@@ -205,5 +205,5 @@ class TrainConfig(DefaultTrainingConfig):
                 return int(p > 0.75 and obs['state'][0, 0] > 0.5)
 
             env = MultiCameraBinaryRewardClassifierWrapper(env, reward_func)
-        env = GripperPenaltyWrapper(env, penalty=-0.02)
+        env = GripperPenaltyWrapper(env, penalty=-0.02) #引入对夹爪的惩罚
         return env

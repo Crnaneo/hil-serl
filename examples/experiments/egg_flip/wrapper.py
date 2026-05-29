@@ -40,7 +40,7 @@ class EggClassifierWrapper(gym.Wrapper):
         egg_class, confidence = self.compute_reward(obs)
         info["succeed"] = 0
         if confidence >= self.confidence_threshold:
-            if (egg_class == 1 and self.egg_initial == 0) or (egg_class == 0 and self.egg_initial == 1):
+            if (egg_class == 1 and self.egg_initial == 0) or (egg_class == 0 and self.egg_initial == 1):# 如果翻面执行了就是成功，如果面是相同的那就固定是失败
                 print(f"Egg class: {egg_class}, Confidence: {confidence}")
                 rew = 1
                 done = True

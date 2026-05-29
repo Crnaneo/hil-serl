@@ -168,6 +168,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
 
     def critic_loss_fn(self, batch, params: Params, rng: PRNGKey):
         """classes that inherit this class can change this function"""
+        #对Q函数的训练过程
         batch_size = batch["rewards"].shape[0]
         # Extract continuous actions for critic
         actions = batch["actions"][..., :-1]
@@ -175,9 +176,9 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         rng, next_action_sample_key = jax.random.split(rng)
         next_actions, next_actions_log_probs = self._compute_next_actions(
             batch, next_action_sample_key
-        )
+        )#对下一个状态 动作的预测（直接用actor的策略）
 
-        # Evaluate next Qs for all ensemble members (cheap because we're only doing the forward pass)
+        # Evaluate next Qs for all ensemble members (cheap because we're only doing the forward pass)估计下一步的Q值 Q是参数落后版的对当前状态估计的Q
         target_next_qs = self.forward_target_critic(
             batch["next_observations"],
             next_actions,
@@ -195,14 +196,14 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             )
             target_next_qs = target_next_qs[subsample_idcs]
 
-        # Minimum Q across (subsampled) ensemble members
+        # Minimum Q across (subsampled) ensemble members 保守估计
         target_next_min_q = target_next_qs.min(axis=0)
         chex.assert_shape(target_next_min_q, (batch_size,))
 
         target_q = (
             batch["rewards"]
-            + self.config["discount"] * batch["masks"] * target_next_min_q
-        )
+            + self.config["discount"] * batch["masks"] * target_next_min_q #mask在这里用 结束就不算未来了
+        )#贝尔曼方程计算
         chex.assert_shape(target_q, (batch_size,))
 
         if self.config["backup_entropy"]:
@@ -218,7 +219,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         )
         target_qs = target_q[None].repeat(self.config["critic_ensemble_size"], axis=0)
         chex.assert_equal_shape([predicted_qs, target_qs])
-        critic_loss = jnp.mean((predicted_qs - target_qs) ** 2)
+        critic_loss = jnp.mean((predicted_qs - target_qs) ** 2)#MSE损失计算
 
         info = {
             "critic_loss": critic_loss,
@@ -386,9 +387,9 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             loss_fns.keys()
         ), f"Invalid gradient steps: {networks_to_update}"
         for key in loss_fns.keys() - networks_to_update:
-            loss_fns[key] = lambda params, rng: (0.0, {})
+            loss_fns[key] = lambda params, rng: (0.0, {})#计算损失
 
-        new_state, info = self.state.apply_loss_fns(
+        new_state, info = self.state.apply_loss_fns( #梯度传播 参数更新
             loss_fns, pmap_axis=pmap_axis, has_aux=True
         )
 
