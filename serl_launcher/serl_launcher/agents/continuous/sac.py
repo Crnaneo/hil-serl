@@ -1,3 +1,19 @@
+# =============================================================================
+# 【★ SAC 智能体核心模块】sac.py
+# 文件功能：
+#   实现 Soft Actor-Critic (SAC) 算法，支持多种变体配置：
+#     - SAC（默认）
+#     - TD3（固定标准差）
+#     - REDQ（大集笼 Critic 随机子采样）
+#     - SAC-ensemble（执行实体 Critic 集笼）
+#
+# 主要组件：
+#   - SACAgent：核心类，封装 Actor/Critic/Temperature 网络和训练逻辑
+#   - 小批量 critic loss（Bellman 误差）
+#   - 策略 policy loss（最大化 Q - 溫度 * 熵）
+#   - 温度 temperature loss（自动调节熵目标）
+#   - create_pixels：为基于图像观测的任务创建完整智能体
+# =============================================================================
 from functools import partial
 from typing import Iterable, Optional, Tuple, FrozenSet
 
@@ -20,11 +36,17 @@ from serl_launcher.utils.train_utils import _unpack
 
 class SACAgent(flax.struct.PyTreeNode):
     """
-    Online actor-critic supporting several different algorithms depending on configuration:
-     - SAC (default)
-     - TD3 (policy_kwargs={"std_parameterization": "fixed", "fixed_std": 0.1})
-     - REDQ (critic_ensemble_size=10, critic_subsample_size=2)
-     - SAC-ensemble (critic_ensemble_size>>1)
+    【★ SAC 智能体核心类】
+    基于 JAX/Flax 实现的在线 Actor-Critic 算法，支持多种变体配置：
+      - SAC（默认）
+      - TD3 (policy_kwargs={"std_parameterization": "fixed", "fixed_std": 0.1})
+      - REDQ (critic_ensemble_size=10, critic_subsample_size=2)
+      - SAC-ensemble (critic_ensemble_size>>1)
+
+    内部三个网络：
+      - actor：策略网络（Gaussian 分布）
+      - critic： Q 函数网络（critic_ensemble_size 个并行 Critic）
+      - temperature：熵系数 alpha（用于控制熵正则化强度）
     """
 
     state: JaxRLTrainState
@@ -40,8 +62,8 @@ class SACAgent(flax.struct.PyTreeNode):
         train: bool = True,
     ) -> jax.Array:
         """
-        Forward pass for critic network.
-        Pass grad_params to use non-default parameters (e.g. for gradients).
+        Critic 网络前向传播：计算 Q(s, a) 值。
+        grad_params: 传入非默认参数时用于梯度计算。
         """
         if train:
             assert rng is not None, "Must specify rng when training"
@@ -61,8 +83,8 @@ class SACAgent(flax.struct.PyTreeNode):
         rng: PRNGKey,
     ) -> jax.Array:
         """
-        Forward pass for target critic network.
-        Pass grad_params to use non-default parameters (e.g. for gradients).
+        目标 Critic 网络前向传播：使用 target_params 计算 Q_target(s', a')。
+        目标网络参数经 EMA 软更新（soft_target_update_rate）。
         """
         return self.forward_critic(
             observations, actions, rng=rng, grad_params=self.state.target_params
@@ -76,8 +98,7 @@ class SACAgent(flax.struct.PyTreeNode):
         rng: PRNGKey,
     ) -> jax.Array:
         """
-        Forward pass for target critic network.
-        Pass grad_params to use non-default parameters (e.g. for gradients).
+        JIT 编译的目标 Critic 前向传播（预热身/评估时使用）。
         """
         return self.forward_critic(
             observations, actions, rng=rng, grad_params=self.state.target_params
@@ -92,8 +113,8 @@ class SACAgent(flax.struct.PyTreeNode):
         train: bool = True,
     ) -> distrax.Distribution:
         """
-        Forward pass for policy network.
-        Pass grad_params to use non-default parameters (e.g. for gradients).
+        Actor 网络前向传播：返回动作的概率分布 pi(a|s)。
+        grad_params: 传入非默认参数时用于梯度计算。
         """
         if train:
             assert rng is not None, "Must specify rng when training"
@@ -109,8 +130,8 @@ class SACAgent(flax.struct.PyTreeNode):
         self, *, grad_params: Optional[Params] = None
     ) -> distrax.Distribution:
         """
-        Forward pass for temperature Lagrange multiplier.
-        Pass grad_params to use non-default parameters (e.g. for gradients).
+        温度参数前向传播：返回当前熵系数 alpha。
+        alpha 用于平衡 Q 值和熵正则化：越大越鼓励探索。
         """
         return self.state.apply_fn(
             {"params": grad_params or self.state.params}, name="temperature"
@@ -120,8 +141,8 @@ class SACAgent(flax.struct.PyTreeNode):
         self, entropy: jnp.ndarray, *, grad_params: Optional[Params] = None
     ) -> distrax.Distribution:
         """
-        Forward pass for Lagrange penalty for temperature.
-        Pass grad_params to use non-default parameters (e.g. for gradients).
+        计算温度的 Lagrange 惩罚项：用于约束实际熵大于目标熵。
+        网络结构: 实际熵 H(pi) >= target_entropy。
         """
         return self.state.apply_fn(
             {"params": grad_params or self.state.params},

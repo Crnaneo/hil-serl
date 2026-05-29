@@ -17,7 +17,7 @@ from serl_launcher.networks.reward_classifier import load_classifier_func
 
 from experiments.config import DefaultTrainingConfig
 from experiments.ram_insertion.wrapper import RAMEnv
-
+#默认已经夹起 但也会定期执行重抓引入抓取变化
 class EnvConfig(DefaultEnvConfig):
     SERVER_URL = "http://127.0.0.2:5000/"
     REALSENSE_CAMERAS = {
@@ -93,9 +93,9 @@ class TrainConfig(DefaultTrainingConfig):
     image_keys = ["wrist_1", "wrist_2"]
     classifier_keys = ["wrist_1", "wrist_2"]
     proprio_keys = ["tcp_pose", "tcp_vel", "tcp_force", "tcp_torque", "gripper_pose"]
-    buffer_period = 1000
-    checkpoint_period = 5000
-    steps_per_update = 50
+    buffer_period = 1000 #落盘频率
+    checkpoint_period = 5000 #检查点存储频率
+    steps_per_update = 50 #多少步执行一次更新
     encoder_type = "resnet-pretrained"
     setup_mode = "single-arm-fixed-gripper"
 
@@ -104,15 +104,16 @@ class TrainConfig(DefaultTrainingConfig):
             fake_env=fake_env,
             save_video=save_video,
             config=EnvConfig(),
-        )
-        env = GripperCloseEnv(env)
+        )#底层机器人行动，本质是一个FrankaEnv
+        env = GripperCloseEnv(env)#夹爪关闭（需要一直是夹紧状态）
         if not fake_env:
-            env = SpacemouseIntervention(env)
-        env = RelativeFrame(env)
-        env = Quat2EulerWrapper(env)
-        env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)
-        env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
-        if classifier:
+            env = SpacemouseIntervention(env) #人类干预 只有真实环境有
+        env = RelativeFrame(env)#坐标系统（绝对——>相对）
+        env = Quat2EulerWrapper(env)#姿态转化
+        env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)#重组观测数据格式
+        env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)#一步做几个动作（目前这块全都没用）
+        #一层一层打包往上传，上层的控制下层的
+        if classifier:#对分类奖励器的处理
             classifier = load_classifier_func(
                 key=jax.random.PRNGKey(0),
                 sample=env.observation_space.sample(),
@@ -125,5 +126,5 @@ class TrainConfig(DefaultTrainingConfig):
                 # added check for z position to further robustify classifier, but should work without as well
                 return int(sigmoid(classifier(obs)) > 0.85 and obs['state'][0, 6] > 0.04)
 
-            env = MultiCameraBinaryRewardClassifierWrapper(env, reward_func)
+            env = MultiCameraBinaryRewardClassifierWrapper(env, reward_func) #已经有了全部的执行信息，输出奖励信号（根据分类器）
         return env

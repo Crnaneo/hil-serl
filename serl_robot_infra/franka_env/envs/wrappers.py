@@ -190,7 +190,7 @@ class GripperCloseEnv(gym.ActionWrapper):
 
     def action(self, action: np.ndarray) -> np.ndarray:
         new_action = np.zeros((7,), dtype=np.float32)
-        new_action[:6] = action.copy()
+        new_action[:6] = action.copy()#保证夹爪是关闭的
         return new_action
 
     def step(self, action):
@@ -204,7 +204,7 @@ class GripperCloseEnv(gym.ActionWrapper):
         return self.env.reset(**kwargs)
 
     
-class SpacemouseIntervention(gym.ActionWrapper):
+class SpacemouseIntervention(gym.ActionWrapper):#人工干预执行
     def __init__(self, env, action_indices=None):
         super().__init__(env)
 
@@ -223,14 +223,14 @@ class SpacemouseIntervention(gym.ActionWrapper):
         Output:
         - action: spacemouse action if nonezero; else, policy action
         """
-        expert_a, buttons = self.expert.get_action()
+        expert_a, buttons = self.expert.get_action()#读取spacemouse数据
         self.left, self.right = tuple(buttons)
         intervened = False
         
-        if np.linalg.norm(expert_a) > 0.001:
+        if np.linalg.norm(expert_a) > 0.001:#如果遥感有位移 就表示进入干预
             intervened = True
 
-        if self.gripper_enabled:
+        if self.gripper_enabled:#夹爪逻辑处理
             if self.left:  # close gripper
                 gripper_action = np.random.uniform(-1, -0.9, size=(1,))
                 intervened = True
@@ -248,18 +248,18 @@ class SpacemouseIntervention(gym.ActionWrapper):
 
         if intervened:
             return expert_a, True
-
+        #如果有人类干预，返回专家动作，否则返回机器人动作
         return action, False
 
     def step(self, action):
 
-        new_action, replaced = self.action(action)
+        new_action, replaced = self.action(action)#判断有没有人类干预的动作
 
-        obs, rew, done, truncated, info = self.env.step(new_action)
+        obs, rew, done, truncated, info = self.env.step(new_action)#按照干预结果执行动作
         if replaced:
-            info["intervene_action"] = new_action
+            info["intervene_action"] = new_action #标记动作有干预（只是标记）
         info["left"] = self.left
-        info["right"] = self.right
+        info["right"] = self.right #(这块在后面被删了 只是临时记录夹爪数据)
         return obs, rew, done, truncated, info
 
 class DualSpacemouseIntervention(gym.ActionWrapper):

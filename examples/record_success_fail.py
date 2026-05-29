@@ -6,9 +6,9 @@ import pickle as pkl
 import datetime
 from absl import app, flags
 from pynput import keyboard
-
 from experiments.mappings import CONFIG_MAPPING
 
+#训练奖励分类器用的代码，给一堆成功失败帧
 FLAGS = flags.FLAGS
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
 flags.DEFINE_integer("successes_needed", 200, "Number of successful transistions to collect.")
@@ -18,7 +18,7 @@ success_key = False
 def on_press(key):
     global success_key
     try:
-        if str(key) == 'Key.space':
+        if str(key) == 'Key.space':   #按下成功键 标记成功
             success_key = True
     except AttributeError:
         pass
@@ -59,7 +59,7 @@ def main(_):
             successes.append(transition)
             pbar.update(1)
             success_key = False
-        else:
+        else:           #只要没按键，当前帧就是失败帧
             failures.append(transition)
 
         if done or truncated:

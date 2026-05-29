@@ -35,11 +35,11 @@ class TrainConfig(DefaultTrainingConfig):
                             fake_env=fake_env,
                             save_video=save_video,
                             config=EggFlipEnvConfig(),
-                    )
+                    )#获取初始观测
         
         env = EggFlipActionWrapper(env)
         env = EggFlipSpacemouseIntervention(env)
-        env = Quat2EulerWrapper(env)
+        env = Quat2EulerWrapper(env) #把姿态四元数的多余维度删掉
         env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)
         env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
         
@@ -49,8 +49,8 @@ class TrainConfig(DefaultTrainingConfig):
                 sample=env.observation_space.sample(),
                 image_keys=self.classifier_keys,
                 checkpoint_path="classifier_ckpt/",
-                n_way=3,
+                n_way=3, #这里就是三维输出了
             )
-            env = EggClassifierWrapper(env, classifier_func)
+            env = EggClassifierWrapper(env, classifier_func)#原来分类器的奖励函数又包了一层，原来的奖励函数只包含检测鸡蛋是哪个面
 
         return env

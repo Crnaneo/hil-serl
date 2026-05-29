@@ -8,14 +8,14 @@ from pynput import keyboard
 
 from franka_env.envs.franka_env import FrankaEnv
 
-class RAMEnv(FrankaEnv):
+class RAMEnv(FrankaEnv):#对于标准franka的继承，适应特定任务
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.should_regrasp = False
 
         def on_press(key):
             if str(key) == "Key.f1":
-                self.should_regrasp = True
+                self.should_regrasp = True #增加需要重抓的标记
 
         listener = keyboard.Listener(
             on_press=on_press)
@@ -65,7 +65,7 @@ class RAMEnv(FrankaEnv):
         requests.post(self.url + "update_param", json=self.config.COMPLIANCE_PARAM)
 
 
-    def regrasp(self):
+    def regrasp(self):#处理夹爪脱落逻辑（需要一定人类干预执行）
         # use compliance mode for coupled reset
         self._update_currpos()
         self._send_pos_command(self.currpos)
@@ -102,12 +102,12 @@ class RAMEnv(FrankaEnv):
         time.sleep(0.5)
 
 
-    def reset(self, joint_reset=False, **kwargs):
+    def reset(self, joint_reset=False, **kwargs):#重抓，复位流程，执行完了调用，轨迹固定可以自动复位
         self.last_gripper_act = time.time()
         if self.save_video:
             self.save_video_recording()
 
-        # if True:
+        # if True:在定期实现重抓操作
         if self.should_regrasp:
             self.regrasp()
             self.should_regrasp = False

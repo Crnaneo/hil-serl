@@ -210,9 +210,9 @@ class FrankaEnv(gym.Env):
         """standard gym step function."""
         start_time = time.time()
         action = np.clip(action, self.action_space.low, self.action_space.high)
-        xyz_delta = action[:3]
-
-        self.nextpos = self.currpos.copy()
+        xyz_delta = action[:3]#动作坐标裁剪
+        # action_scale控制动作幅度，action只需输出在最大幅度直接的比例（-1到1之间）
+        self.nextpos = self.currpos.copy()#获取位置信息（需要改）
         self.nextpos[:3] = self.nextpos[:3] + xyz_delta * self.action_scale[0]
 
         # GET ORIENTATION FROM ACTION
@@ -221,19 +221,19 @@ class FrankaEnv(gym.Env):
             * Rotation.from_quat(self.currpos[3:])
         ).as_quat()
 
-        gripper_action = action[6] * self.action_scale[2]
+        gripper_action = action[6] * self.action_scale[2] #坐标变换，算出目标位置
 
-        self._send_gripper_command(gripper_action)
-        self._send_pos_command(self.clip_safety_box(self.nextpos))
+        self._send_gripper_command(gripper_action) #控制夹爪 发送一个浮点数，大于等于0.5开 小于等于-0.5关（需要改）
+        self._send_pos_command(self.clip_safety_box(self.nextpos))#执行动作 发送要移动到的目标位置坐标（需要改）
 
         self.curr_path_length += 1
         dt = time.time() - start_time
-        time.sleep(max(0, (1.0 / self.hz) - dt))
+        time.sleep(max(0, (1.0 / self.hz) - dt)) #控制频率
 
-        self._update_currpos()
-        ob = self._get_obs()
-        reward = self.compute_reward(ob)
-        done = self.curr_path_length >= self.max_episode_length or reward or self.terminate
+        self._update_currpos()#获取最新机器人状态
+        ob = self._get_obs()#根据上一步更新的状态数据 获取观测（处理上一步的数据）
+        reward = self.compute_reward(ob)#这里的奖励只是计算末端位态和目标的误差 还不涉及视觉相关
+        done = self.curr_path_length >= self.max_episode_length or reward or self.terminate #判断任务是否完成
         return ob, int(reward), done, False, {"succeed": reward}
 
     def compute_reward(self, obs) -> bool:
