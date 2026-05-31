@@ -5,7 +5,7 @@ import numpy as np
 
 from franka_env.envs.wrappers import (
     Quat2EulerWrapper,
-    SpacemouseIntervention,
+    HumanIntervention,
     MultiCameraBinaryRewardClassifierWrapper,
     GripperCloseEnv
 )
@@ -16,10 +16,11 @@ from serl_launcher.wrappers.chunking import ChunkingWrapper
 from serl_launcher.networks.reward_classifier import load_classifier_func
 
 from experiments.config import DefaultTrainingConfig
-from experiments.ram_insertion.wrapper import RAMEnv
+from experiments.ram_insertion.wrapper import DemoEnv
 #默认已经夹起 但也会定期执行重抓引入抓取变化
 class EnvConfig(DefaultEnvConfig):
     SERVER_URL = "http://127.0.0.2:5000/"
+    TELEOP_URL = "ws://127.0.0.1:8765"
     REALSENSE_CAMERAS = {
         "wrist_1": {
             "serial_number": "127122270146",
@@ -101,14 +102,14 @@ class TrainConfig(DefaultTrainingConfig):
     setup_mode = "single-arm-fixed-gripper"
 
     def get_environment(self, fake_env=False, save_video=False, classifier=False):
-        env = RAMEnv(
+        envConfig = EnvConfig()
+        env = DemoEnv(
             fake_env=fake_env,
             save_video=save_video,
-            config=EnvConfig(),
+            config=envConfig,
         )#底层机器人行动，本质是一个FrankaEnv
-        env = GripperCloseEnv(env)#夹爪关闭（需要一直是夹紧状态）
         if not fake_env:
-            env = SpacemouseIntervention(env) #人类干预 只有真实环境有
+            env = HumanIntervention(env,url=envConfig.TELEOP_URL) #人类干预 只有真实环境有
         env = RelativeFrame(env)#坐标系统（绝对——>相对）
         env = Quat2EulerWrapper(env)#姿态转化
         env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)#重组观测数据格式

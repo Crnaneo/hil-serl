@@ -6,9 +6,9 @@ import numpy as np
 import requests
 from pynput import keyboard
 
-from franka_env.envs.franka_env import FrankaEnv
+from franka_env.envs.interbotix_env import InterbotixEnv
 
-class RAMEnv(FrankaEnv):#对于标准franka的继承，适应特定任务
+class DemoEnv(InterbotixEnv):#对于标准franka的继承，适应特定任务
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.should_regrasp = False
