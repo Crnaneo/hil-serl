@@ -1,4 +1,5 @@
 import time
+import json
 from gymnasium import Env, spaces
 import gymnasium as gym
 import numpy as np
@@ -6,9 +7,11 @@ from gymnasium.spaces import Box
 import copy
 from franka_env.spacemouse.spacemouse_expert import SpaceMouseExpert
 import requests
+import websocket
 from scipy.spatial.transform import Rotation as R
-from franka_env.envs.franka_env import FrankaEnv
+from franka_env.envs.interbotix_env import InterbotixEnv
 from typing import List
+
 
 sigmoid = lambda x: 1 / (1 + np.exp(-x))
 
@@ -203,8 +206,8 @@ class GripperCloseEnv(gym.ActionWrapper):
     def reset(self, **kwargs):
         return self.env.reset(**kwargs)
 
-    
-class SpacemouseIntervention(gym.ActionWrapper):#人工干预执行
+
+class SpacemouseIntervention(gym.ActionWrapper):  # 人工干预执行
     def __init__(self, env, action_indices=None):
         super().__init__(env)
 
@@ -215,6 +218,75 @@ class SpacemouseIntervention(gym.ActionWrapper):#人工干预执行
         self.expert = SpaceMouseExpert()
         self.left, self.right = False, False
         self.action_indices = action_indices
+
+    def action(self, action: np.ndarray) -> np.ndarray:
+        """
+        Input:
+        - action: policy action
+        Output:
+        - action: spacemouse action if nonezero; else, policy action
+        """
+        expert_a, buttons = self.expert.get_action()  # 读取spacemouse数据
+        self.left, self.right = tuple(buttons)
+        intervened = False
+
+        if np.linalg.norm(expert_a) > 0.001:  # 如果遥感有位移 就表示进入干预
+            intervened = True
+
+        if self.gripper_enabled:  # 夹爪逻辑处理
+            if self.left:  # close gripper
+                gripper_action = np.random.uniform(-1, -0.9, size=(1,))
+                intervened = True
+            elif self.right:  # open gripper
+                gripper_action = np.random.uniform(0.9, 1, size=(1,))
+                intervened = True
+            else:
+                gripper_action = np.zeros((1,))
+            expert_a = np.concatenate((expert_a, gripper_action), axis=0)
+
+        if self.action_indices is not None:
+            filtered_expert_a = np.zeros_like(expert_a)
+            filtered_expert_a[self.action_indices] = expert_a[self.action_indices]
+            expert_a = filtered_expert_a
+
+        if intervened:
+            return expert_a, True
+        # 如果有人类干预，返回专家动作，否则返回机器人动作
+        return action, False
+
+    def step(self, action):
+
+        new_action, replaced = self.action(action)  # 判断有没有人类干预的动作
+
+        obs, rew, done, truncated, info = self.env.step(new_action)  # 按照干预结果执行动作
+        if replaced:
+            info["intervene_action"] = new_action  # 标记动作有干预（只是标记）
+        info["left"] = self.left
+        info["right"] = self.right  # (这块在后面被删了 只是临时记录夹爪数据)
+        return obs, rew, done, truncated, info
+
+class HumanIntervention(gym.ActionWrapper):#人工干预执行
+    def __init__(self, env, url,action_indices=None):
+        super().__init__(env)
+
+        self.gripper_enabled = True
+        if self.action_space.shape == (6,):
+            self.gripper_enabled = False
+
+        self.expert = SpaceMouseExpert()
+        self.left, self.right = False, False
+        self.url = url
+        self.ws = None
+        self._connect_ws()
+        self.action_indices = action_indices
+
+    def _connect_ws(self):
+        """建立WebSocket连接"""
+        try:
+            self.ws = websocket.create_connection(self.url)
+        except Exception as e:
+            print(f"[HumanIntervention] WebSocket连接失败: {e}")
+            self.ws = None
 
     def action(self, action: np.ndarray) -> np.ndarray:
         """
@@ -251,16 +323,33 @@ class SpacemouseIntervention(gym.ActionWrapper):#人工干预执行
         #如果有人类干预，返回专家动作，否则返回机器人动作
         return action, False
 
-    def step(self, action):
-
-        new_action, replaced = self.action(action)#判断有没有人类干预的动作
-
-        obs, rew, done, truncated, info = self.env.step(new_action)#按照干预结果执行动作
+    def step(self, action): #修改后的人工干预数据
+        _, new_action, follow_mode= self._teleop_step()
+        replaced = False
+        if follow_mode:
+            action = new_action
+            replaced = True
+            obs, rew, done, truncated, info = self.env.teleop_step()
+        else:
+            obs, rew, done, truncated, info = self.env.step(action)#按照干预结果执行动作
         if replaced:
-            info["intervene_action"] = new_action #标记动作有干预（只是标记）
+            info["intervene_action"] = action #标记动作有干预（只是标记）
         info["left"] = self.left
         info["right"] = self.right #(这块在后面被删了 只是临时记录夹爪数据)
         return obs, rew, done, truncated, info
+    def _teleop_step(self):
+        try:
+            if self.ws is None:
+                self._connect_ws()
+            self.ws.send('get')
+            res = self.ws.recv()
+            data = json.loads(res)
+            return data["state"], data["action"], data["follow_mode"]
+        except Exception as e:
+            print(f"[HumanIntervention] WebSocket通信异常: {e}")
+            self.ws = None
+            raise e
+
 
 class DualSpacemouseIntervention(gym.ActionWrapper):
     def __init__(self, env, action_indices=None, gripper_enabled=True):

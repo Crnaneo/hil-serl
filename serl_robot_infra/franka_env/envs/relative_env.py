@@ -45,7 +45,7 @@ class RelativeFrame(gym.Wrapper):
 
         # this is to convert the spacemouse intervention action
         if "intervene_action" in info:
-            info["intervene_action"] = self.transform_action_inv(info["intervene_action"])
+            info["intervene_action"] = self.transform_action_inv(info["intervene_action"])#把人类干预数据进行坐标变换，用于后续把动作丢到buffer里 
 
         # Update transform matrix
         self.transform_matrix = construct_transform_matrix(obs["state"]["tcp_pose"])
