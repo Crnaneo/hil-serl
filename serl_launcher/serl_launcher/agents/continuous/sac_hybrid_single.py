@@ -515,7 +515,10 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         # Config
         assert not entropy_per_dim, "Not implemented"
         if target_entropy is None:
-            target_entropy = -actions.shape[-1] / 2
+            # The actor models only the six continuous arm dimensions.  The last
+            # dimension is selected by the separate three-action gripper DQN and
+            # must not contribute to SAC's continuous-action entropy target.
+            target_entropy = -(actions.shape[-1] - 1) / 2
 
         return cls(
             state=state,

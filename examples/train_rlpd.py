@@ -24,6 +24,8 @@
 
 import glob
 import time
+import datetime
+import cv2
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -32,6 +34,7 @@ from absl import app, flags
 from flax.training import checkpoints
 import os
 import copy
+import shutil
 import pickle as pkl
 from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
 from natsort import natsorted
@@ -41,6 +44,7 @@ from serl_launcher.agents.continuous.sac_hybrid_single import SACAgentHybridSing
 from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualArm
 from serl_launcher.utils.timer_utils import Timer
 from serl_launcher.utils.train_utils import concat_batches
+from serl_launcher.utils.gripper_utils import discretize_gripper_command
 
 from agentlace.trainer import TrainerServer, TrainerClient
 from agentlace.data.data_store import QueuedDataStore
@@ -70,6 +74,19 @@ flags.DEFINE_integer("eval_checkpoint_step", 0, "Step to evaluate the checkpoint
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate.")
 flags.DEFINE_boolean("save_video", False, "Save video.")
 
+# ─── 每轮轨迹视频（actor 专用）───
+flags.DEFINE_boolean(
+    "episode_video",
+    True,
+    "actor 每跑完一个 episode 就保存一个 mp4，单帧 = 左边 head 相机 + 右边 wrist 相机。",
+)
+flags.DEFINE_string(
+    "episode_video_dir", "episode_videos", "每轮轨迹视频的输出目录（相对启动目录）。"
+)
+flags.DEFINE_integer(
+    "episode_video_scale", 2, "视频里每路相机图像的放大倍数（128 → 256 取 2）。"
+)
+
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
 )  # debug mode will disable wandb logging
@@ -82,8 +99,251 @@ sharding = jax.sharding.PositionalSharding(devices)  # 将模型复制到所有�
 
 
 def print_green(x):
-    """\u8f93出绿色定制控制台日志。"""
+    """绿色日志——**仅用于任务成功**的提示。"""
     return print("\033[92m {}\033[00m".format(x))
+
+
+def print_red(x):
+    """红色日志——**仅用于任务结束/失败**的提示（以及致命配置错误）。"""
+    return print("\033[91m {}\033[00m".format(x))
+
+
+def print_yellow(x):
+    """黄色日志——用于运行时信息：耗时统计、策略同步、复位引导等。"""
+    return print("\033[93m {}\033[00m".format(x))
+
+
+def _discretize_single_gripper_action(action, deadband=0.5):
+    """Map a 7-D single-arm action's gripper component to {-1, 0, 1}."""
+    action = np.asarray(action).copy()
+    if action.shape != (7,):
+        raise ValueError(
+            f"single-arm learned-gripper action must have shape (7,), got {action.shape}"
+        )
+    action[-1] = float(discretize_gripper_command(action[-1], deadband))
+    return action
+
+
+def _prepare_transition_for_replay(
+    transition,
+    setup_mode,
+    gripper_deadband=0.5,
+    align_intervention_action=False,
+    joint_pose_slice=None,
+    action_scale=None,
+):
+    """Normalize learned-gripper transitions to the Hybrid SAC replay schema.
+
+    Older demonstrations used a continuous seventh component and did not contain
+    grasp_penalty.  Hybrid SAC's grasp critic instead indexes three DQN outputs,
+    so every stored gripper action must be an exact {-1, 0, 1} label.
+    """
+    transition = transition.copy()
+    if align_intervention_action:
+        if joint_pose_slice is None or action_scale is None:
+            raise ValueError(
+                "joint_pose_slice and action_scale are required to align demo actions"
+            )
+        start, stop = joint_pose_slice
+        if stop - start < 6:
+            raise ValueError("joint_pose_slice must contain at least six arm joints")
+        obs_state = np.asarray(transition["observations"]["state"]).reshape(-1)
+        next_state = np.asarray(
+            transition["next_observations"]["state"]
+        ).reshape(-1)
+        scale = np.asarray(action_scale)
+        aligned_action = np.asarray(transition["actions"]).copy()
+        # Repair only the six arm dimensions.  The gripper component is a DQN
+        # semantic command and is discretized separately below.
+        joint_delta = next_state[start:stop] - obs_state[start:stop]
+        aligned_action[:6] = joint_delta[:6] / scale[:6]
+        transition["actions"] = aligned_action
+
+    if setup_mode == "single-arm-learned-gripper":
+        transition["actions"] = _discretize_single_gripper_action(
+            transition["actions"], deadband=gripper_deadband
+        )
+
+    if setup_mode in (
+        "single-arm-learned-gripper",
+        "dual-arm-learned-gripper",
+    ):
+        infos = transition.get("infos", {})
+        penalty = transition.get("grasp_penalty", infos.get("grasp_penalty"))
+        if penalty is None:
+            # Legacy data without a stored discrete command-switch event cannot
+            # be reconstructed reliably from continuous gripper motion.  Zero
+            # is preferable to guessing from delayed feedback, which repeatedly
+            # penalizes multi-step motion and sign noise.
+            penalty = 0.0
+        transition["grasp_penalty"] = float(np.asarray(penalty))
+    return transition
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 每轮轨迹视频录制：单帧 = 左边 head 相机 + 右边 wrist 相机
+# ─────────────────────────────────────────────────────────────────────────────
+
+_VIDEO_FONT = cv2.FONT_HERSHEY_SIMPLEX
+_VIDEO_PANEL_W = 460       # 右侧数据面板宽度（能装下 7 个 ±0.000 格式的数）
+_VIDEO_PANEL_MIN_H = 280   # 数据面板至少需要的高度；图像不够高时给左侧补黑边
+_VC_TEXT = (235, 235, 235)
+_VC_DIM = (150, 150, 150)
+_VC_POLICY = (0, 200, 0)    # BGR 绿：策略自主控制
+_VC_HUMAN = (0, 165, 255)   # BGR 橙：人工干预中
+
+
+class EpisodeVideoRecorder:
+    """把一个 episode 的多相机拼接帧攒在内存，episode 结束时写出一个 mp4。
+
+    单帧布局：[各路相机按 image_keys 横向拼接 | 右侧数据面板]。
+    demo 任务即 左=head、中=wrist、右=位姿/动作/干预状态。
+
+    数据面板里的三类信息全部取自已在内存的量（obs / actions / 包装层属性），
+    不额外读机器人、不跑神经网络，因此每步成本只有 cv2 绘字的亚毫秒级开销。
+    写盘只发生在 episode 结束时——此刻 actor 正在等人工复位，属于死时间，
+    因此不会挤占控制周期，[ACTOR] 的稳态频率不受影响。
+    """
+
+    def __init__(self, image_keys, out_dir, fps, scale=2, enabled=True):
+        self.image_keys = list(image_keys or [])
+        self.out_dir = os.path.abspath(out_dir)
+        self.fps = max(float(fps), 1.0)
+        self.scale = max(int(scale), 1)
+        self.enabled = bool(enabled) and len(self.image_keys) > 0
+        self.frames = []
+        self.episode_idx = 0
+        if self.enabled:
+            os.makedirs(self.out_dir, exist_ok=True)
+
+    @staticmethod
+    def _single_frame_rgb(img):
+        """剥掉 ChunkingWrapper 的 frame-stack 维，取最新一帧 (H,W,3) RGB。"""
+        arr = np.asarray(img)
+        while arr.ndim > 3:
+            arr = arr[-1]
+        return arr
+
+    @staticmethod
+    def _fmt_vec(vec, fmt="{:+.2f}"):
+        """把向量排成定宽一行；None 返回 n/a（开局帧没有动作/绝对角）。"""
+        if vec is None:
+            return "n/a"
+        arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+        return " ".join(fmt.format(float(x)) for x in arr)
+
+    def _build_text_panel(self, height, meta):
+        """右侧数据面板：干预状态 + 关节位姿（绝对/相对）+ 本步动作。"""
+        panel = np.full((height, _VIDEO_PANEL_W, 3), 30, dtype=np.uint8)
+        if meta is None:
+            # episode 起始帧：此刻还没执行过动作，只标一个分隔
+            cv2.putText(panel, "EPISODE START (after reset)", (14, 34),
+                        _VIDEO_FONT, 0.52, _VC_DIM, 1, cv2.LINE_AA)
+            return panel
+
+        human = bool(meta.get("intervened"))
+        lines = [
+            (f"step {int(meta.get('step', 0)):3d} / {int(meta.get('max_step', 0))}",
+             0.55, _VC_TEXT, 1),
+            # 当前这一步的控制权归属：橙字 = 人在接管，绿字 = 策略自主
+            ("HUMAN INTERVENTION" if human else "POLICY (autonomous)",
+             0.58, _VC_HUMAN if human else _VC_POLICY, 2),
+            ("-- joint angle (rad) --", 0.40, _VC_DIM, 1),
+            # abs = 机器人真实关节角；rel = abs - q_reset，即策略实际看到的观测
+            ("abs " + self._fmt_vec(meta.get("joint_abs")), 0.38, _VC_TEXT, 1),
+            ("rel " + self._fmt_vec(meta.get("joint_rel")), 0.38, _VC_TEXT, 1),
+            (f"gripper {float(meta.get('gripper', 0.0)):+.3f}", 0.40, _VC_TEXT, 1),
+            ("-- action --", 0.40, _VC_DIM, 1),
+            # nrm = replay 动作；wire = 前 6 维为 rad 增量，第 7 维为离散指令
+            ("nrm " + self._fmt_vec(meta.get("action")), 0.38, _VC_TEXT, 1),
+            ("wire " + self._fmt_vec(meta.get("action_real"), "{:+.3f}"),
+             0.38, _VC_TEXT, 1),
+            (f"reward {meta.get('reward', 0)}   return "
+             f"{float(meta.get('ret', 0.0)):.1f}", 0.40, _VC_DIM, 1),
+        ]
+        y = 30
+        for text, sc, color, th in lines:
+            cv2.putText(panel, text, (14, y), _VIDEO_FONT, sc, color, th, cv2.LINE_AA)
+            y += 25
+        return panel
+
+    def _compose(self, obs, meta=None):
+        """拼成一张 [相机图 | 数据面板] 的 BGR 帧（供 cv2.VideoWriter 直接写）。"""
+        tiles = []
+        for key in self.image_keys:
+            if key not in obs:
+                continue
+            rgb = self._single_frame_rgb(obs[key])
+            if rgb.ndim != 3 or rgb.shape[-1] != 3:
+                continue
+            bgr = np.ascontiguousarray(rgb[..., ::-1].astype(np.uint8))  # RGB→BGR
+            if self.scale > 1:
+                h, w = bgr.shape[:2]
+                bgr = cv2.resize(
+                    bgr, (w * self.scale, h * self.scale),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+            # 相机名标在左上角（先描黑边再写白字，浅色背景也看得清）
+            cv2.putText(bgr, key, (6, 20), _VIDEO_FONT, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(bgr, key, (6, 20), _VIDEO_FONT, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+            tiles.append(bgr)
+        if not tiles:
+            return None
+        # 各路分辨率不一致时补黑边，保证横向拼接不报错
+        h = max(t.shape[0] for t in tiles)
+        tiles = [
+            t if t.shape[0] == h else np.concatenate(
+                [t, np.zeros((h - t.shape[0], t.shape[1], 3), dtype=np.uint8)], axis=0
+            )
+            for t in tiles
+        ]
+        left = np.concatenate(tiles, axis=1)
+        # 图像比数据面板矮时补黑边，保证整个 episode 的帧尺寸恒定
+        height = max(left.shape[0], _VIDEO_PANEL_MIN_H)
+        if left.shape[0] < height:
+            left = np.concatenate(
+                [left, np.zeros((height - left.shape[0], left.shape[1], 3), np.uint8)],
+                axis=0,
+            )
+        return np.concatenate([left, self._build_text_panel(height, meta)], axis=1)
+
+    def add(self, obs, meta=None):
+        """记一帧。meta=None 表示 episode 起始帧（尚未执行动作）。"""
+        if not self.enabled:
+            return
+        frame = self._compose(obs, meta)
+        if frame is not None:
+            self.frames.append(frame)
+
+    def save(self, success: bool):
+        """写出当前 episode 的 mp4 并清空缓存；返回路径（未启用/无帧/失败返回 None）。"""
+        if not self.enabled:
+            return None
+        self.episode_idx += 1
+        frames, self.frames = self.frames, []
+        if not frames:
+            return None
+        tag = "success" if success else "failure"
+        name = (
+            f"ep{self.episode_idx:04d}"
+            f"_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            f"_{tag}_{len(frames)}f.mp4"
+        )
+        path = os.path.join(self.out_dir, name)
+        h, w = frames[0].shape[:2]
+        try:
+            writer = cv2.VideoWriter(
+                path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h)
+            )
+            if not writer.isOpened():
+                raise RuntimeError("cv2.VideoWriter 打开失败（缺 mp4v 编码器？）")
+            for frame in frames:
+                writer.write(frame)
+            writer.release()
+        except Exception as e:
+            print_red(f"[VIDEO] 第 {self.episode_idx} 轮视频保存失败: {e}")
+            return None
+        return path
 
 
 ##############################################################################
@@ -105,6 +365,9 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
       env: 水果Framka 机器人 Gym 环境
       sampling_rng: JAX PRNG Key
     """
+    learned_single_gripper = config.setup_mode == "single-arm-learned-gripper"
+    gripper_deadband = getattr(config, "gripper_action_deadband", 0.5)
+
     if FLAGS.eval_checkpoint_step:#评估模式
         success_counter = 0
         time_list = []
@@ -128,6 +391,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     seed=key
                 )
                 actions = np.asarray(jax.device_get(actions))
+                if learned_single_gripper:
+                    actions = _discretize_single_gripper_action(
+                        actions, deadband=gripper_deadband
+                    )
 
                 next_obs, reward, done, truncated, info = env.step(actions)
                 obs = next_obs
@@ -147,11 +414,31 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         return  # after done eval, return and exit
     
     # ---- 可选：从检查点恢复起始步（断点续训）----
-    start_step = (
-        int(os.path.basename(natsorted(glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")))[-1])[12:-4]) + 1
-        if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path)
-        else 0
-    )
+    # 依据 checkpoint_path/buffer/transitions_{step}.pkl 的最大 step 推断续训起点。
+    # 注意：目录存在但没有 pkl（上次未跑到 buffer_period 就退出）时必须回退到 0，
+    # 否则 glob 结果为空、取 [-1] 会 IndexError。
+    start_step = 0
+    if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path):
+        buffer_files = natsorted(
+            glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl"))
+        )
+        if buffer_files:
+            try:
+                start_step = (
+                    int(os.path.basename(buffer_files[-1])[12:-4]) + 1
+                )
+                print_yellow(f"从 buffer 推断 actor 起始步: {start_step}")
+            except ValueError:
+                print_yellow(
+                    f"无法从 {os.path.basename(buffer_files[-1])} 解析步数，actor 从 0 开始"
+                )
+        else:
+            print_yellow("checkpoint_path 下无 buffer/*.pkl，actor 从 step 0 开始")
+    else:
+        print_red(
+            "[actor] 未传 --checkpoint_path，transition 不会落盘！"
+            "若需保留采集数据请重启并指定新的 --checkpoint_path"
+        )
 
     # 将在线缓冲区和干预缓冲区注册到 TrainerClient
     datastore_dict = {
@@ -170,9 +457,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     )
 
     # 学习器将新策略参数推送到 Actor 时的回调
+    _recv_count = [0]
     def update_params(params):
         nonlocal agent
         agent = agent.replace(state=agent.state.replace(params=params))
+        _recv_count[0] += 1
+        # 诊断：确认 actor 在初始网络之后是否持续收到 learner 的策略更新
+        if _recv_count[0] == 1 or _recv_count[0] % 10 == 0:
+            print_yellow(f"[actor recv] 已收到第 {_recv_count[0]} 次策略更新")
 
     client.recv_network_callback(update_params)#策略更新回调
 
@@ -182,6 +474,26 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     obs, _ = env.reset()
     done = False
 
+    # ─── 每轮轨迹录一个视频（单帧 = 左 head | 右 wrist）───
+    ep_video = EpisodeVideoRecorder(
+        image_keys=config.image_keys,
+        out_dir=FLAGS.episode_video_dir,
+        fps=getattr(env.unwrapped, "hz", 10),
+        scale=FLAGS.episode_video_scale,
+        enabled=FLAGS.episode_video,
+    )
+    if ep_video.enabled:
+        print_yellow(
+            f"[VIDEO] 每轮轨迹视频输出到 {ep_video.out_dir}（帧内布局 "
+            f"{' | '.join(ep_video.image_keys)} | 数据面板，{ep_video.fps:.0f}fps）"
+        )
+    ep_video.add(obs)  # episode 起始帧（尚未执行动作，无 meta）
+
+    # 前 6 维乘 scale 还原为关节弧度 delta；第 7 维在视频中显示
+    # 真正下发的 {-1,0,1} 夹爪指令。
+    _act_scale = np.asarray(getattr(env.unwrapped, "action_scale", 1.0), dtype=np.float64)
+    _max_ep_len = int(getattr(env.unwrapped, "max_episode_length", 0) or 0)
+
     # training loop
     timer = Timer()
     running_return = 0.0
@@ -189,9 +501,46 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     intervention_count = 0      # episode 内干预次数
     intervention_steps = 0      # episode 内干预步数
 
+    # ─── 每步分段耗时统计（诊断一轮 200ms 到底花在哪里）───
+    # 与 wrapper.py 的 [RATE] 日志互补：
+    #   [ACTOR] 统计 actor 循环的四大块（推理 / env.step / buffer 写入 / 复位等待）
+    #   [RATE]  统计 env.step 内部的四段（发动作 / 小延时 / 读状态 / 构造 obs）
+    ACTOR_TIMING_INTERVAL = 50  # 每多少步打印一次区间均值（<=0 关闭）
+    _seg_acc = {
+        "infer": 0.0,       # 策略推理（sample_actions）
+        "env_step": 0.0,    # env.step（含 wrapper 链与 WebSocket 往返）
+        "buffer": 0.0,      # transition 构造 + deepcopy + insert
+        "video": 0.0,       # 视频帧拼接（每步，亚毫秒）
+        "reset_wait": 0.0,  # episode 结尾的人工复位等待 + 视频写盘（仅 done 时发生）
+        "dump": 0.0,        # 落盘 pickle（仅 buffer_period 到点时发生）
+        "total": 0.0,
+    }
+    _seg_n = [0]
+
+    # 分段耗时明细落盘（每步一行 CSV），与 wrapper 的 env_rate_*.csv 同目录便于对齐
+    _timing_log = None
+    if ACTOR_TIMING_INTERVAL > 0:
+        try:
+            _tl_dir = "timing_logs"
+            os.makedirs(_tl_dir, exist_ok=True)
+            _tl_path = os.path.join(
+                _tl_dir, f"actor_timing_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+            )
+            # buffering=1 行缓冲，进程异常退出也不丢已写行
+            _timing_log = open(_tl_path, "a", buffering=1, encoding="utf-8")
+            _timing_log.write(
+                "wall_time,step,total_ms,infer_ms,env_step_ms,"
+                "buffer_ms,video_ms,reset_wait_ms,dump_ms\n"
+            )
+            print_yellow(f"[ACTOR] 分段耗时明细写入 {_tl_path}")
+        except Exception as e:
+            print_red(f"[ACTOR] 无法创建耗时日志文件，仅控制台输出: {e}")
+            _timing_log = None
+
     pbar = tqdm.tqdm(range(start_step, config.max_steps), dynamic_ncols=True)
     for step in pbar:
         timer.tick("total")
+        _t0 = time.time()
 
         with timer.context("sample_actions"):
             if step < config.random_steps:
@@ -206,11 +555,19 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     argmax=False,
                 )
                 actions = np.asarray(jax.device_get(actions))
+            if learned_single_gripper:
+                # Hybrid policy already returns {-1,0,1}; doing this explicitly also
+                # makes random exploration and future callers obey the DQN action set.
+                actions = _discretize_single_gripper_action(
+                    actions, deadband=gripper_deadband
+                )
+        _t_infer = time.time()
 
         # Step environment
         with timer.context("step_env"):
 
             next_obs, reward, done, truncated, info = env.step(actions) #在执行更新的时候会检测有没有人类干预
+            _t_env = time.time()
             #这一步底下具体做了什么 控制链路
             if "left" in info:
                 info.pop("left")
@@ -221,6 +578,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             # FrankaEnv 的 wrapper 会将人类动作写入 info["intervene_action"]
             if "intervene_action" in info:
                 actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
+                if learned_single_gripper:
+                    actions = _discretize_single_gripper_action(
+                        actions, deadband=gripper_deadband
+                    )
                 intervention_steps += 1
                 if not already_intervened:
                     intervention_count += 1
@@ -237,8 +598,20 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 masks=1.0 - done,
                 dones=done,
             )
-            if 'grasp_penalty' in info:
-                transition['grasp_penalty']= info['grasp_penalty']
+            transition = _prepare_transition_for_replay(
+                transition,
+                setup_mode=config.setup_mode,
+                gripper_deadband=gripper_deadband,
+            )
+            if learned_single_gripper:
+                if "grasp_penalty" not in info:
+                    raise RuntimeError(
+                        "single-arm learned-gripper transition is missing "
+                        "info['grasp_penalty']; check GripperPenaltyWrapper"
+                    )
+                transition["grasp_penalty"] = float(info["grasp_penalty"])
+            elif "grasp_penalty" in info:
+                transition["grasp_penalty"] = float(info["grasp_penalty"])
             # 【写入在线缓冲区】所有 transition（包括干预和自主）写入 actor_env buffer
             data_store.insert(transition)
             transitions.append(copy.deepcopy(transition))
@@ -247,21 +620,88 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 intvn_data_store.insert(transition)
                 demo_transitions.append(copy.deepcopy(transition))
 
+            _t_buf = time.time()
             obs = next_obs
+            # 本步视频帧：数据全部取自已在内存的量，不额外读机器人。
+            # actions 此时已是“实际存进 buffer 的动作”（干预时已被 intervene_action 覆盖）。
+            _state_vec = np.asarray(next_obs["state"]).reshape(-1)
+            _wire_action = np.asarray(actions, dtype=np.float64).copy()
+            _wire_action[:6] *= _act_scale[:6]
+            _wire_action[6] = discretize_gripper_command(_wire_action[6])
+            ep_video.add(
+                next_obs,
+                {
+                    "step": getattr(env.unwrapped, "curr_path_length", 0),
+                    "max_step": _max_ep_len,
+                    "joint_abs": getattr(env.unwrapped, "curr_joint_positions", None),
+                    # Gym Dict flattening is alphabetical here:
+                    # gripper_pose[0], joint_effort[1:8], joint_pose[8:15], joint_vel[15:22].
+                    "joint_rel": _state_vec[8:15],
+                    "gripper": float(_state_vec[0]) if _state_vec.size else 0.0,
+                    "action": actions,
+                    "action_real": _wire_action,
+                    "reward": reward,
+                    "ret": running_return,
+                    "intervened": already_intervened,
+                },
+            )
+            _t_vid = time.time()
+            _t_reset = _t_vid  # 未结束 episode 时无复位开销
             if done or truncated:#结束的收尾
+                _ep_success = bool(info.get("succeed", False))
                 info["episode"]["intervention_count"] = intervention_count
                 info["episode"]["intervention_steps"] = intervention_steps
+                # succeed 是 bool，wandb 无法绘曲线；额外发一份 float 以便看成功率
+                info["success"] = float(_ep_success)
                 stats = {"environment": info}  # send stats to the learner to log， 给日志写干预数据
                 client.request("send-stats", stats)
+                # 写出本轮轨迹视频（写盘落在 episode 结尾，不影响稳态控制周期）
+                _vid_path = ep_video.save(_ep_success)
+                if _vid_path:
+                    print_yellow(f"[VIDEO] 已保存本轮轨迹视频 {_vid_path}")
                 pbar.set_description(f"last return: {running_return}")
                 running_return = 0.0#重置参数
                 intervention_count = 0
                 intervention_steps = 0
                 already_intervened = False
                 client.update()
+                # ─── 自研设备：episode 结束后等待人工复位（mark 按钮 1→0 确认）───
+                # 与 record_demos.py 的交互一致；不支持 mark 的环境（如 Franka）无
+                # _read_state 方法，自动跳过，保持原有立即 reset 逻辑。
+                _mark_forced = bool(info.get("mark", 0) == 1)
+                if hasattr(env.unwrapped, "_read_state"):
+                    # 通知 learner：进入人工复位，训练早期应暂停训练
+                    client.request("send-stats", {"control": {"actor_resetting": True}})
+                    if _ep_success:
+                        print_green("[任务成功] 请将机械臂/物体复位到起始位置。")
+                    elif _mark_forced:
+                        print_red("[强制失败 (mark)] 请将机械臂/物体复位到起始位置。")
+                    else:
+                        print_red("[Episode 结束/超时] 请将机械臂/物体复位到起始位置。")
+                    # mark==1 触发强制失败时按钮仍按下，先等释放；
+                    # 其他情况 mark 通常为 0，等待立即通过。
+                    while env.unwrapped._read_state().get("mark", 0) != 0:
+                        time.sleep(0.1)
+                    print_yellow("复位完成后按一次按钮 (mark 1→0) 开始下一轮...")
+                    # 等待按下 (mark→1)
+                    while env.unwrapped._read_state().get("mark", 0) != 1:
+                        time.sleep(0.1)
+                    # 等待释放 (mark→0)
+                    while env.unwrapped._read_state().get("mark", 0) != 0:
+                        time.sleep(0.1)
+                    # 通知 learner：复位完成，可恢复训练
+                    client.request("send-stats", {"control": {"actor_resetting": False}})
+                    print_yellow("开始下一 episode。")
                 obs, _ = env.reset()
+                ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
+                _t_reset = time.time()
 
-        if step > 0 and config.buffer_period > 0 and step % config.buffer_period == 0:#给缓冲区写数据
+        if (
+            step > 0
+            and config.buffer_period > 0
+            and step % config.buffer_period == 0
+            and FLAGS.checkpoint_path is not None  # 未传 --checkpoint_path 时跳过落盘，避免崩溃
+        ):#给缓冲区写数据
             # dump to pickle file
             buffer_path = os.path.join(FLAGS.checkpoint_path, "buffer")
             demo_buffer_path = os.path.join(FLAGS.checkpoint_path, "demo_buffer")
@@ -279,6 +719,50 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 demo_transitions = []
 
         timer.tock("total")
+
+        # ─── 分段耗时汇总：每 ACTOR_TIMING_INTERVAL 步打印一次区间均值 ───
+        _t_end = time.time()
+        _d_infer = _t_infer - _t0
+        _d_env = _t_env - _t_infer
+        _d_buf = _t_buf - _t_env
+        _d_video = _t_vid - _t_buf
+        _d_reset = _t_reset - _t_vid
+        _d_dump = _t_end - _t_reset
+        _d_total = _t_end - _t0
+        _seg_acc["infer"] += _d_infer
+        _seg_acc["env_step"] += _d_env
+        _seg_acc["buffer"] += _d_buf
+        _seg_acc["video"] += _d_video
+        _seg_acc["reset_wait"] += _d_reset
+        _seg_acc["dump"] += _d_dump
+        _seg_acc["total"] += _d_total
+        _seg_n[0] += 1
+        if _timing_log is not None:
+            try:
+                _timing_log.write(
+                    f"{_t_end:.3f},{step},{_d_total * 1000:.2f},"
+                    f"{_d_infer * 1000:.2f},{_d_env * 1000:.2f},"
+                    f"{_d_buf * 1000:.2f},{_d_video * 1000:.2f},"
+                    f"{_d_reset * 1000:.2f},{_d_dump * 1000:.2f}\n"
+                )
+            except Exception:
+                pass  # 日志写入失败不影响训练
+        if ACTOR_TIMING_INTERVAL > 0 and _seg_n[0] >= ACTOR_TIMING_INTERVAL:
+            n = _seg_n[0]
+            avg = {k: v / n * 1000.0 for k, v in _seg_acc.items()}  # 转毫秒
+            # 稳态周期：排除 episode 结尾的人工复位与落盘尖峰
+            steady = avg["infer"] + avg["env_step"] + avg["buffer"] + avg["video"]
+            print_yellow(
+                f"[ACTOR] 近 {n} 步均值 total={avg['total']:.1f}ms | "
+                f"infer={avg['infer']:.1f} env_step={avg['env_step']:.1f} "
+                f"buffer={avg['buffer']:.1f} video={avg['video']:.1f} "
+                f"reset_wait={avg['reset_wait']:.1f} "
+                f"dump={avg['dump']:.1f} | 稳态(不含复位/落盘)={steady:.1f}ms "
+                f"→ {1000.0 / max(steady, 1e-6):.2f}Hz"
+            )
+            for k in _seg_acc:
+                _seg_acc[k] = 0.0
+            _seg_n[0] = 0
 
         if step % config.log_period == 0:
             stats = {"timer": timer.get_average_times()}
@@ -314,9 +798,40 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     )
     step = start_step
 
+    # ─── 训练早期：actor 人工复位期间暂停 learner，避免在停滞数据上过拟合 ───
+    # actor 进入/退出复位时通过 send-stats 的 "control" 字段通知 learner。
+    # 数据节流是"累计配额式"的，learner 可能持有未用完的配额余额，
+    # 复位期间会把余额跑在停滞数据上；此标志是即时刹车，与节流互补，故全程启用。
+    PAUSE_ON_RESET = True              # 复位期间是否暂停训练（全程生效）
+    reset_pause_flag = [False]         # 线程共享标志：actor 是否正在人工复位
+    UTD_WARN_THRESHOLD = 20            # critic_utd 超此值视为过高（online 数据严重不足），红色告警，可调
+    # checkpoint 挂起后最多再等多少步；超出则不再等复位窗口，直接强制落盘。
+    # 取 2×checkpoint_period；正常情况下一个 episode 约 190 learner 步就会遇到复位，
+    # 故该兜底仅在 actor 卡死/已退出/episode 长时间不结束时生效。
+    CKPT_PENDING_MAX_STEPS = 2000
+
+    # ─── 大/小检查点策略 ───
+    # 每 BIG_CKPT_PERIOD 步保存一个大检查点（永久保留）；
+    # 每 checkpoint_period 步保存一个小检查点，只保留最新大检查点之后的，其余删除。
+    BIG_CKPT_PERIOD = 5000
+
+    # ─── 数据节流：限制"梯度步 / 新增环境步"比例 ───
+    # learner 默认全速跑（本机 ~17.7 it/s），而 actor 只有 ~1.7 步/s，
+    # 比例高达 10:1，等于把同一批极少的 online 数据反复训练上千次 → 记忆式过拟合
+    # （表现为 critic_loss→0 但成功率不涨）。这里强制 learner 等待 actor 产出新数据。
+    # 实际 critic UTD = GRAD_STEPS_PER_ENV_STEP × cta_ratio；取 2 时为 2×2=4，
+    # 与原版 HIL-SERL（actor 10Hz 自然得到 1.77×2≈3.5）基本对齐。
+    GRAD_STEPS_PER_ENV_STEP = 2        # 每条新 online transition 最多允许的梯度步数，可调
+    THROTTLE_ENABLED = True            # 关掉即恢复原来的全速训练行为
+    _last_utd_msg = [""]               # UTD 日志去重，避免刷屏
+
     def stats_callback(type: str, payload: dict) -> dict:
         """接收 Actor 发来的统计信息并记录到 WandB。"""
         assert type == "send-stats", f"Invalid request type: {type}"
+        # 控制信令（复位暂停）不写入 wandb，仅更新共享标志
+        if "control" in payload:
+            reset_pause_flag[0] = bool(payload["control"].get("actor_resetting", False))
+            return {}
         if wandb_logger is not None:
             wandb_logger.log(payload, step=step)
         return {}  # not expecting a response
@@ -342,9 +857,12 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     pbar.update(len(replay_buffer) - pbar.n)  # Update progress bar
     pbar.close()
 
+    # 记录训练开始时的 online 数据量，节流逻辑只统计"本次运行新增"的数据
+    online_size_at_start = len(replay_buffer)
+
     # 将初始策略网络参数发布给 Actor
     server.publish_network(agent.state.params)
-    print_green("sent initial network to actor")
+    print_yellow("sent initial network to actor")
 
     # 【RLPD 核心】创建 50/50 采样迭代器：一半在线 + 一半示范
     # 50/50 sampling from RLPD, half from demo and half from online experience
@@ -365,6 +883,83 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
 
     # wait till the replay buffer is filled with enough data
     timer = Timer()
+
+    # ─── checkpoint 落盘时机：到点先挂起，等复位窗口再写 ───
+    # save_checkpoint 是同步阻塞 IO（含 ResNet 权重 + optimizer state），
+    # 在梯度步之间直接落盘会插入百毫秒级停顿；而 actor 人工复位期间训练本就已暂停，
+    # 是天然的落盘窗口。None 表示无挂起；非 None 时存储 (trigger_step, is_big)。
+    _ckpt_pending = None  # (trigger_step, is_big) 或 None
+
+    def _get_big_ckpt_steps(ckpt_dir: str) -> set:
+        """读取已记录的大检查点步数集合（跨重启持久化）。"""
+        marker = os.path.join(ckpt_dir, "big_checkpoints.txt")
+        if not os.path.exists(marker):
+            return set()
+        with open(marker) as f:
+            return {int(line.strip()) for line in f if line.strip()}
+
+    def _add_big_ckpt(ckpt_dir: str, step: int) -> None:
+        """记录一个大检查点步数到标记文件。"""
+        marker = os.path.join(ckpt_dir, "big_checkpoints.txt")
+        with open(marker, "a") as f:
+            f.write(f"{step}\n")
+
+    def _cleanup_checkpoints(ckpt_dir: str) -> None:
+        """清理检查点：大检查点永久保留，小检查点只保留最新大检查点之后的。"""
+        if not os.path.isdir(ckpt_dir):
+            return
+        recorded_big = _get_big_ckpt_steps(ckpt_dir)
+
+        all_steps = []
+        for name in os.listdir(ckpt_dir):
+            if not name.startswith("checkpoint_"):
+                continue
+            try:
+                all_steps.append(int(name[len("checkpoint_"):]))
+            except ValueError:
+                continue
+        if not all_steps:
+            return
+
+        # 大检查点：有标记记录 或 步数为 BIG_CKPT_PERIOD 的整数倍（兼容旧检查点）
+        big_steps = {
+            s for s in all_steps if s in recorded_big or s % BIG_CKPT_PERIOD == 0
+        }
+        latest_big = max(big_steps) if big_steps else 0
+
+        for s in all_steps:
+            if s in big_steps:
+                continue
+            if s <= latest_big:
+                shutil.rmtree(
+                    os.path.join(ckpt_dir, f"checkpoint_{s}"), ignore_errors=True
+                )
+                print_yellow(f"[learner] 清理旧小检查点 checkpoint_{s}")
+
+    def _save_ckpt(cur_step: int, reason: str, is_big: bool = False) -> None:
+        """落盘当前 agent 权重。
+
+        cur_step 用落盘时刻的真实步数（而非触发时的 step），使文件名忠实反映权重
+        对应的训练步数，续训时 latest_checkpoint 解析出的 start_step 才不会回退。
+
+        大检查点（is_big=True）永久保留并记录到 big_checkpoints.txt；
+        小检查点在每次保存后自动清理：只保留最新大检查点之后的。
+        """
+        if not FLAGS.checkpoint_path:
+            return
+        ckpt_dir = os.path.abspath(FLAGS.checkpoint_path)
+        # keep 设大值，删除策略完全由 _cleanup_checkpoints 管理
+        checkpoints.save_checkpoint(
+            ckpt_dir, agent.state, step=cur_step, keep=100000
+        )
+        if is_big:
+            _add_big_ckpt(ckpt_dir, cur_step)
+            print_yellow(
+                f"[learner] ★ 大检查点已保存 step={cur_step}（{reason}），永久保留"
+            )
+        else:
+            print_yellow(f"[learner] 小检查点已保存 step={cur_step}（{reason}）")
+        _cleanup_checkpoints(ckpt_dir)
     
     if isinstance(agent, SACAgent):
         train_critic_networks_to_update = frozenset({"critic"})
@@ -376,6 +971,40 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     for step in tqdm.tqdm(
         range(start_step, config.max_steps), dynamic_ncols=True, desc="learner"
     ):
+        # ─── actor 复位期间暂停训练（step 不前进，等复位完成再继续）───
+        _pause_start = None
+        while PAUSE_ON_RESET and reset_pause_flag[0]:
+            if _pause_start is None:
+                _pause_start = time.time()
+                print_yellow(f"[learner] actor 复位中，暂停训练 (step {step})")
+                # 复位窗口就是落盘窗口：此时训练已停，IO 不挤占梯度步时间
+                if _ckpt_pending:
+                    _trig, _big = _ckpt_pending
+                    _save_ckpt(step, f"复位窗口，触发于 step {_trig}", is_big=_big)
+                    _ckpt_pending = None
+            if time.time() - _pause_start > 300:  # 超时保护，防止 actor 异常导致永久卡死
+                print_yellow(f"[learner] 复位暂停超时，强制恢复训练 (step {step})")
+                break
+            time.sleep(0.1)
+        if _pause_start is not None:
+            print_yellow(f"[learner] 复位完成，恢复训练 (step {step})")
+
+        # ─── 数据节流：梯度步不得超过 (新增 online 数据量 × GRAD_STEPS_PER_ENV_STEP) ───
+        _throttle_start = None
+        while THROTTLE_ENABLED and (step - start_step) > (
+            GRAD_STEPS_PER_ENV_STEP
+            * max(len(replay_buffer) - online_size_at_start, 1)
+        ):
+            if _throttle_start is None:
+                _throttle_start = time.time()
+            elif time.time() - _throttle_start > 60:
+                print_red(
+                    f"[learner] 已等待 actor 新数据 60s+（online={len(replay_buffer)}），"
+                    "请确认 actor 存活且未长时间处于人工复位"
+                )
+                _throttle_start = time.time()
+            time.sleep(0.05)
+
         # 【高 UTD 训练】: n-1 次纯 Critic 更新 + 1 次全网络更新
         # run n-1 critic updates and 1 critic + actor update.
         # This makes training on GPU faster by reducing the large batch transfer time from CPU to GPU
@@ -406,20 +1035,63 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
         if step > 0 and step % (config.steps_per_update) == 0:
             agent = jax.block_until_ready(agent)
             server.publish_network(agent.state.params)
+            # 诊断：确认 learner 循环内的定期 publish 确实在发生
+            print_yellow(f"[learner publish] 已在 step {step} 推送策略给 actor")
 
         if step % config.log_period == 0 and wandb_logger:
             wandb_logger.log(update_info, step=step)
             wandb_logger.log({"timer": timer.get_average_times()}, step=step)
+            # critic UTD：目标累计更新预算 40000 / 当前 online buffer transition 数
+            # 向下取整（online 数据很多时可为 0），仅用于观察，不改变训练更新逻辑
+            online_size = len(replay_buffer)
+            critic_utd = 40000 // max(online_size, 1)
+            # 真实过拟合指标：本次运行的梯度步 / 本次运行新增的 online 数据量
+            new_online = max(online_size - online_size_at_start, 1)
+            grad_per_env = (step - start_step) / new_online
+            wandb_logger.log(
+                {
+                    "online_buffer_size": online_size,
+                    "critic_utd": critic_utd,
+                    "grad_steps_per_env_step": grad_per_env,
+                },
+                step=step,
+            )
+            _utd_msg = (
+                f"[UTD] online_buffer={online_size} (+{new_online}), "
+                f"critic_utd≈{critic_utd}, grad/env≈{grad_per_env:.1f}"
+            )
+            # 只在数值变化时打印，避免刷屏
+            if _utd_msg != _last_utd_msg[0]:
+                _last_utd_msg[0] = _utd_msg
+                if critic_utd > UTD_WARN_THRESHOLD:
+                    print_red(
+                        f"{_utd_msg}  ⚠️ online 数据严重不足，critic 易过拟合不收敛"
+                    )
+                else:
+                    print_yellow(_utd_msg)
 
         if (
             step > 0
             and config.checkpoint_period
             and step % config.checkpoint_period == 0
         ):
-            # 定期保存策略检查点
-            checkpoints.save_checkpoint(
-                os.path.abspath(FLAGS.checkpoint_path), agent.state, step=step, keep=100
-            )
+            _is_big = (step % BIG_CKPT_PERIOD == 0)
+            if PAUSE_ON_RESET:
+                # 只挂起，实际落盘发生在下一次复位暂停窗口内
+                _ckpt_pending = (step, _is_big)
+                _tag = "大检查点" if _is_big else "小检查点"
+                print_yellow(
+                    f"[learner] {_tag}已挂起 (step {step})，等 actor 下一次复位落盘"
+                )
+            else:
+                # 未启用复位暂停时不存在落盘窗口，退化为到点立即保存
+                _save_ckpt(step, "到点立即", is_big=_is_big)
+
+        # 兜底：挂起后长时间未遇到复位时强制落盘，避免权重完全不落盘。
+        if _ckpt_pending and step - _ckpt_pending[0] >= CKPT_PENDING_MAX_STEPS:
+            _trig, _big = _ckpt_pending
+            _save_ckpt(step, f"挂起超 {CKPT_PENDING_MAX_STEPS} 步强制", is_big=_big)
+            _ckpt_pending = None
 
 
 ##############################################################################
@@ -513,7 +1185,7 @@ def main(_):
         ckpt_number = os.path.basename(
             checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path))
         )[11:]
-        print_green(f"Loaded previous checkpoint at step {ckpt_number}.")
+        print_yellow(f"Loaded previous checkpoint at step {ckpt_number}.")
 
     def create_replay_buffer_and_wandb_logger():
         """创建内存高效在线缓冲区和 WandB 日志记录器。"""
@@ -546,45 +1218,74 @@ def main(_):
         )
 
         assert FLAGS.demo_path is not None
+        gripper_deadband = getattr(config, "gripper_action_deadband", 0.5)
+        joint_pose_slice = getattr(config, "intervention_joint_pose_slice", None)
+        intervention_action_scale = getattr(
+            config, "intervention_action_scale", None
+        )
+        align_intervention_action = (
+            joint_pose_slice is not None and intervention_action_scale is not None
+        )
         # 预载人类示范数据到 demo_buffer（最开始的预存储）
         for path in FLAGS.demo_path:
             with open(path, "rb") as f:
                 transitions = pkl.load(f)
                 for transition in transitions:
-                    if 'infos' in transition and 'grasp_penalty' in transition['infos']:
-                        transition['grasp_penalty'] = transition['infos']['grasp_penalty']
+                    transition = _prepare_transition_for_replay(
+                        transition,
+                        setup_mode=config.setup_mode,
+                        gripper_deadband=gripper_deadband,
+                        align_intervention_action=align_intervention_action,
+                        joint_pose_slice=joint_pose_slice,
+                        action_scale=intervention_action_scale,
+                    )
                     demo_buffer.insert(transition)
-        print_green(f"demo buffer size: {len(demo_buffer)}")
-        print_green(f"online buffer size: {len(replay_buffer)}")
+        print_yellow(f"demo buffer size: {len(demo_buffer)}")
+        print_yellow(f"online buffer size: {len(replay_buffer)}")
 
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "buffer")
         ):
-            for file in glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl")):
+            for file in natsorted(
+                glob.glob(os.path.join(FLAGS.checkpoint_path, "buffer/*.pkl"))
+            ):
                 with open(file, "rb") as f:
                     transitions = pkl.load(f)
                     for transition in transitions:
+                        transition = _prepare_transition_for_replay(
+                            transition,
+                            setup_mode=config.setup_mode,
+                            gripper_deadband=gripper_deadband,
+                        )
                         replay_buffer.insert(transition)
-            print_green(
+            print_yellow(
                 f"Loaded previous buffer data. Replay buffer size: {len(replay_buffer)}"
             )
 
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "demo_buffer")
         ):
-            for file in glob.glob(
-                os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl")
+            for file in natsorted(
+                glob.glob(os.path.join(FLAGS.checkpoint_path, "demo_buffer/*.pkl"))
             ):
                 with open(file, "rb") as f:
                     transitions = pkl.load(f)
                     for transition in transitions:
+                        transition = _prepare_transition_for_replay(
+                            transition,
+                            setup_mode=config.setup_mode,
+                            gripper_deadband=gripper_deadband,
+                            align_intervention_action=align_intervention_action,
+                            joint_pose_slice=joint_pose_slice,
+                            action_scale=intervention_action_scale,
+                        )
                         demo_buffer.insert(transition)
-            print_green(
+            print_yellow(
                 f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
             )
 
         # learner loop
-        print_green("starting learner loop")
+        print_yellow("starting learner loop")
         learner(
             sampling_rng,
             agent,
@@ -600,7 +1301,7 @@ def main(_):
         intvn_data_store = QueuedDataStore(50000)
 
         # actor loop
-        print_green("starting actor loop")
+        print_yellow("starting actor loop")
         actor(
             agent,
             data_store,

@@ -78,6 +78,7 @@ def create_classifier(
     sample: Dict,
     image_keys: List[str],
     n_way: int = 2,
+    learning_rate: float = 1e-4,
 ):
     """
     【奖励分类器 - 创建函数】
@@ -114,7 +115,7 @@ def create_classifier(
     encoder_def = EncodingWrapper(
         encoder=encoders,
         use_proprio=False,
-        enable_stacking=True,
+        enable_stacking=False,
         image_keys=image_keys,
     )
     # 根据 n_way 选择分类器类型
@@ -123,11 +124,11 @@ def create_classifier(
     else:
         classifier_def = NWayClassifier(encoder_def=encoder_def, n_way=n_way)
     params = classifier_def.init(key, sample)["params"]
-    # 创建 Flax TrainState，使用 Adam 优化器（1e-4 学习率）
+    # 创建 Flax TrainState，使用 Adam 优化器
     classifier = TrainState.create(
         apply_fn=classifier_def.apply,
         params=params,
-        tx=optax.adam(learning_rate=1e-4),
+        tx=optax.adam(learning_rate=learning_rate),
     )
 
     # ---- 自动下载/加载 ResNet-10 ImageNet 预训练权重 ----

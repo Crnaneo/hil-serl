@@ -18,10 +18,22 @@ from serl_launcher.networks.reward_classifier import create_classifier
 from experiments.mappings import CONFIG_MAPPING
 
 
+def _squeeze_chunk_dim(observations, image_keys):
+    """去掉 ChunkingWrapper 引入的 frame-stack 维度 (B,1,H,W,C)->(B,H,W,C)。
+    reward classifier 的 SpatialLearnedEmbeddings 要求图像为 4 维。"""
+    new_obs = observations
+    for k in image_keys:
+        img = observations[k]
+        if img.ndim == 5 and img.shape[1] == 1:
+            new_obs = new_obs.copy(add_or_replace={k: img[:, 0]})
+    return new_obs
+
+
 FLAGS = flags.FLAGS
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
 flags.DEFINE_integer("num_epochs", 150, "Number of training epochs.")
 flags.DEFINE_integer("batch_size", 256, "Batch size.")
+flags.DEFINE_float("lr", 1e-4, "Learning rate.")
 
 
 
@@ -31,7 +43,6 @@ def main(_):
     env = config.get_environment(fake_env=True, save_video=False, classifier=False)
 
     devices = jax.local_devices()
-    sharding = jax.sharding.PositionalSharding(devices)
     
     # Create buffer for positive transitions
     pos_buffer = ReplayBuffer(
@@ -55,7 +66,7 @@ def main(_):
         sample_args={
             "batch_size": FLAGS.batch_size // 2,
         },
-        device=sharding.replicate(),
+        device=devices[0],
     )
     
     # Create buffer for negative transitions
@@ -81,7 +92,7 @@ def main(_):
         sample_args={
             "batch_size": FLAGS.batch_size // 2,
         },
-        device=sharding.replicate(),
+        device=devices[0],
     )
 
     print(f"failed buffer size: {len(neg_buffer)}")
@@ -94,17 +105,27 @@ def main(_):
     sample = concat_batches(pos_sample, neg_sample, axis=0)
 
     rng, key = jax.random.split(rng)
+    sample_obs = _squeeze_chunk_dim(sample["observations"], config.classifier_keys)
     classifier = create_classifier(key, 
-                                   sample["observations"], 
+                                   sample_obs, 
                                    config.classifier_keys,
+                                   learning_rate=FLAGS.lr,
                                    )
+
+    # 加载已有 checkpoint（如果存在）
+    ckpt_dir = os.path.join(os.getcwd(), "classifier_ckpt/")
+    if os.path.exists(ckpt_dir):
+        classifier = checkpoints.restore_checkpoint(ckpt_dir, classifier)
+        print(f"Resumed from checkpoint step {int(classifier.step)}")
+    else:
+        print("No checkpoint found, training from scratch.")
 
     def data_augmentation_fn(rng, observations):
         for pixel_key in config.classifier_keys:
             observations = observations.copy(
                 add_or_replace={
                     pixel_key: batched_random_crop(
-                        observations[pixel_key], rng, padding=4, num_batch_dims=2
+                        observations[pixel_key], rng, padding=4, num_batch_dims=1
                     )
                 }
             )
@@ -123,9 +144,14 @@ def main(_):
         logits = state.apply_fn(
             {"params": state.params}, batch["observations"], train=False, rngs={"dropout": key}
         )
-        train_accuracy = jnp.mean((nn.sigmoid(logits) >= 0.5) == batch["labels"])
+        preds = nn.sigmoid(logits)
+        labels = batch["labels"]
+        train_accuracy = jnp.mean((preds >= 0.5) == labels)
+        # 分别统计正/负样本的平均预测概率，判断模型是否在分离两类
+        pos_prob = jnp.sum(preds * labels) / (jnp.sum(labels) + 1e-8)
+        neg_prob = jnp.sum(preds * (1.0 - labels)) / (jnp.sum(1.0 - labels) + 1e-8)
 
-        return state.apply_gradients(grads=grads), loss, train_accuracy
+        return state.apply_gradients(grads=grads), loss, train_accuracy, pos_prob, neg_prob
 
     for epoch in tqdm(range(FLAGS.num_epochs)):
         # Sample equal number of positive and negative examples
@@ -136,7 +162,8 @@ def main(_):
             pos_sample, neg_sample, axis=0
         )
         rng, key = jax.random.split(rng)
-        obs = data_augmentation_fn(key, batch["observations"])
+        obs = _squeeze_chunk_dim(batch["observations"], config.classifier_keys)
+        obs = data_augmentation_fn(key, obs)
         batch = batch.copy(
             add_or_replace={
                 "observations": obs,
@@ -145,16 +172,17 @@ def main(_):
         )
             
         rng, key = jax.random.split(rng)
-        classifier, train_loss, train_accuracy = train_step(classifier, batch, key)
+        classifier, train_loss, train_accuracy, pos_prob, neg_prob = train_step(classifier, batch, key)
 
         print(
-            f"Epoch: {epoch+1}, Train Loss: {train_loss:.4f}, Train Accuracy: {train_accuracy:.4f}"
+            f"Epoch: {epoch+1}, Train Loss: {train_loss:.4f}, Train Accuracy: {train_accuracy:.4f}, "
+            f"pos_prob: {pos_prob:.3f}, neg_prob: {neg_prob:.3f}"
         )
 
     checkpoints.save_checkpoint(
-        os.path.join(os.getcwd(), "classifier_ckpt/"),
+        ckpt_dir,
         classifier,
-        step=FLAGS.num_epochs,
+        step=int(classifier.step),
         overwrite=True,
     )
     

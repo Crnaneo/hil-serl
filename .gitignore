@@ -1,0 +1,34 @@
+# Training runs, collected datasets, and generated checkpoints (at any depth).
+first_run/
+classifier_ckpt/
+classifier_data/
+demo_data/
+demo_buffer/
+buffer/
+checkpoints/
+checkpoint_*/
+bc_checkpoints/
+*_ckpt/
+
+# Runtime logs, videos, and local analysis outputs.
+episode_videos/
+timing_logs/
+action_state_delay_logs/
+camera_freeze_logs/
+wandb/
+wandb_charts/
+/hil-serl-analysis-*/
+/tmp/
+/examples/_tmp_compare/
+/probe.csv
+/截屏*.png
+
+# Python/build caches and machine-local settings.
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.pytest_cache/
+.DS_Store
+.idea/
+.qoder/

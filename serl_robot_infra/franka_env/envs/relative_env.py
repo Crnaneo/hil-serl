@@ -39,16 +39,17 @@ class RelativeFrame(gym.Wrapper):
     def step(self, action: np.ndarray):
         # action is assumed to be (x, y, z, rx, ry, rz, gripper)
         # Transform action from end-effector frame to base frame
-        transformed_action = self.transform_action(action)
-        obs, reward, done, truncated, info = self.env.step(transformed_action)
+        # transformed_action = self.transform_action(action)
+        obs, reward, done, truncated, info = self.env.step(action)
         info['original_state_obs'] = copy.deepcopy(obs['state'])
+        #TODO: 和初始位姿做减法，考虑在哪记录初始位姿并减去
 
         # this is to convert the spacemouse intervention action
-        if "intervene_action" in info:
-            info["intervene_action"] = self.transform_action_inv(info["intervene_action"])#把人类干预数据进行坐标变换，用于后续把动作丢到buffer里 
+        # if "intervene_action" in info:
+        #     info["intervene_action"] = self.transform_action_inv(info["intervene_action"])#把人类干预数据进行坐标变换，用于后续把动作丢到buffer里
 
         # Update transform matrix
-        self.transform_matrix = construct_transform_matrix(obs["state"]["tcp_pose"])
+        # self.transform_matrix = construct_transform_matrix(obs["state"]["tcp_pose"])
 
         # Transform observation to spatial frame
         transformed_obs = self.transform_observation(obs)
@@ -74,17 +75,17 @@ class RelativeFrame(gym.Wrapper):
         Transform observations from spatial(base) frame into body(end-effector) frame
         using the transform matrix
         """
-        transform_inv = np.linalg.inv(self.transform_matrix)
-        obs["state"]["tcp_vel"] = transform_inv @ obs["state"]["tcp_vel"]
-
-        if self.include_relative_pose:
-            T_b_o = construct_homogeneous_matrix(obs["state"]["tcp_pose"])
-            T_b_r = self.T_r_o_inv @ T_b_o
-
-            # Reconstruct transformed tcp_pose vector
-            p_b_r = T_b_r[:3, 3]
-            theta_b_r = R.from_matrix(T_b_r[:3, :3]).as_quat()
-            obs["state"]["tcp_pose"] = np.concatenate((p_b_r, theta_b_r))
+        # transform_inv = np.linalg.inv(self.transform_matrix)
+        # obs["state"]["tcp_vel"] = transform_inv @ obs["state"]["tcp_vel"]
+        #
+        # if self.include_relative_pose:
+        #     T_b_o = construct_homogeneous_matrix(obs["state"]["tcp_pose"])
+        #     T_b_r = self.T_r_o_inv @ T_b_o
+        #
+        #     # Reconstruct transformed tcp_pose vector
+        #     p_b_r = T_b_r[:3, 3]
+        #     theta_b_r = R.from_matrix(T_b_r[:3, :3]).as_quat()
+        #     obs["state"]["tcp_pose"] = np.concatenate((p_b_r, theta_b_r))
 
         return obs
 

@@ -5,7 +5,6 @@ import numpy as np
 import pickle as pkl
 import datetime
 from absl import app, flags
-from pynput import keyboard
 from experiments.mappings import CONFIG_MAPPING
 
 #训练奖励分类器用的代码，给一堆成功失败帧
@@ -14,23 +13,15 @@ flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folde
 flags.DEFINE_integer("successes_needed", 200, "Number of successful transistions to collect.")
 
 
-success_key = False
-def on_press(key):
-    global success_key
-    try:
-        if str(key) == 'Key.space':   #按下成功键 标记成功
-            success_key = True
-    except AttributeError:
-        pass
-
 def main(_):
-    global success_key
-    listener = keyboard.Listener(
-        on_press=on_press)
-    listener.start()
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
     config = CONFIG_MAPPING[FLAGS.exp_name]()
-    env = config.get_environment(fake_env=False, save_video=False, classifier=False)
+    env = config.get_environment(
+        fake_env=False,
+        save_video=False,
+        classifier=False,
+        data_collection=True,
+    )
 
     obs, _ = env.reset()
     successes = []
@@ -55,11 +46,12 @@ def main(_):
             )
         )
         obs = next_obs
-        if success_key:
+
+        # 通过 ws 8765 返回的 data["reward"]=1 标记成功
+        if info.get("reward", 0) == 1:
             successes.append(transition)
             pbar.update(1)
-            success_key = False
-        else:           #只要没按键，当前帧就是失败帧
+        else:
             failures.append(transition)
 
         if done or truncated:

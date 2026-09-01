@@ -35,6 +35,13 @@ class SERLObsWrapper(gym.ObservationWrapper):
         }
         return obs
 
+    # 输出 obs 格式:
+    # {
+    #   "state": np.ndarray shape=(19,),     ← 6+6+3+3+1 拼接（维度？）
+    #   "wrist_1": shape=(128,128,3),        ← 从 images 提上来
+    #   "wrist_2": shape=(128,128,3),        ← 从 images 提上来
+    # }
+
     def reset(self, **kwargs):
         obs, info =  self.env.reset(**kwargs)
         return self.observation(obs), info
