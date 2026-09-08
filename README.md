@@ -87,6 +87,9 @@ Check out the [Run with Franka Arm](/docs/franka_walkthrough.md)
  - [Object Handover](/docs/franka_walkthrough.md#3-object-handover)
  - [Egg Flip](/docs/franka_walkthrough.md#4-egg-flip)
 
+For the DROID-driven three-camera Cartesian setup, see
+[DROID × HIL-SERL integration](./docs/droid_integration.md).
+
 <!-- ## Contribution
 
 We welcome contributions to this repository! Fork and submit a PR if you have any improvements to the codebase. Before submitting a PR, please run `pre-commit run --all-files` to ensure that the codebase is formatted correctly. -->
@@ -105,4 +108,3 @@ If you use this code for your research, please cite our paper:
       primaryClass={cs.RO}
 }
 ```
-

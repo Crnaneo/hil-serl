@@ -13,6 +13,8 @@ setup(
         "typing_extensions",
         "opencv-python",
         "lz4",
+        "msgpack>=1.0",
+        "websockets>=12",
         "agentlace@git+https://github.com/youliangtan/agentlace.git@cf2c337c5e3694cdbfc14831b239bd657bc4894d",
     ],
     packages=find_packages(),

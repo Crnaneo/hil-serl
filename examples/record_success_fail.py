@@ -11,6 +11,11 @@ from experiments.mappings import CONFIG_MAPPING
 FLAGS = flags.FLAGS
 flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
 flags.DEFINE_integer("successes_needed", 200, "Number of successful transistions to collect.")
+flags.DEFINE_integer(
+    "positive_tail_frames",
+    10,
+    "For a successful DROID session, label this many final valid frames positive.",
+)
 
 
 def main(_):
@@ -26,35 +31,62 @@ def main(_):
     obs, _ = env.reset()
     successes = []
     failures = []
+    trajectory = []
     success_needed = FLAGS.successes_needed
     pbar = tqdm(total=success_needed)
     
     while len(successes) < success_needed:
         actions = np.zeros(env.action_space.sample().shape) 
         next_obs, rew, done, truncated, info = env.step(actions)
-        if "intervene_action" in info:
+        transition_valid = bool(info.get("transition_valid", True))
+        if transition_valid and "intervene_action" in info:
             actions = info["intervene_action"]
 
-        transition = copy.deepcopy(
-            dict(
-                observations=obs,
-                actions=actions,
-                next_observations=next_obs,
-                rewards=rew,
-                masks=1.0 - done,
-                dones=done,
+        if transition_valid:
+            transition = copy.deepcopy(
+                dict(
+                    observations=obs,
+                    actions=actions,
+                    next_observations=next_obs,
+                    rewards=rew,
+                    masks=float(info.get("bootstrap_mask", 1.0 - done)),
+                    dones=bool(done or info.get("bootstrap_mask") == 0.0),
+                )
             )
-        )
+            trajectory.append(transition)
         obs = next_obs
 
-        # 通过 ws 8765 返回的 data["reward"]=1 标记成功
-        if info.get("reward", 0) == 1:
-            successes.append(transition)
-            pbar.update(1)
-        else:
-            failures.append(transition)
-
         if done or truncated:
+            # The DROID policy observation currently exposes HIL state but no
+            # success/failure outcome. Label the just-finished DROID session
+            # explicitly; only its final frames are positive examples.
+            while True:
+                label = input(
+                    "DROID session outcome? [1=success, 0=failure, s=skip]: "
+                ).strip().lower()
+                if label in {"1", "0", "s"}:
+                    break
+            if label == "1":
+                remaining = success_needed - len(successes)
+                tail_count = min(
+                    len(trajectory), max(1, FLAGS.positive_tail_frames), remaining
+                )
+                tail = trajectory[-tail_count:] if tail_count else []
+                negative_prefix = trajectory[:-tail_count] if tail_count else trajectory
+                failures.extend(copy.deepcopy(negative_prefix))
+                successes.extend(copy.deepcopy(tail))
+                pbar.update(len(tail))
+                print(
+                    f"Added {len(tail)} positive final frames and "
+                    f"{len(trajectory) - len(tail)} earlier negative frames."
+                )
+            elif label == "0":
+                failures.extend(copy.deepcopy(trajectory))
+                print(f"Added {len(trajectory)} negative frames.")
+            else:
+                print("Skipped session.")
+            trajectory = []
+            print("[DROID] Waiting for the first observation of the next session...")
             obs, _ = env.reset()
 
     if not os.path.exists("./classifier_data"):

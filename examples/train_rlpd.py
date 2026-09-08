@@ -78,7 +78,7 @@ flags.DEFINE_boolean("save_video", False, "Save video.")
 flags.DEFINE_boolean(
     "episode_video",
     True,
-    "actor 每跑完一个 episode 就保存一个 mp4，单帧 = 左边 head 相机 + 右边 wrist 相机。",
+    "actor 每跑完一个 DROID session 就保存一个三相机 mp4。",
 )
 flags.DEFINE_string(
     "episode_video_dir", "episode_videos", "每轮轨迹视频的输出目录（相对启动目录）。"
@@ -181,7 +181,7 @@ def _prepare_transition_for_replay(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 每轮轨迹视频录制：单帧 = 左边 head 相机 + 右边 wrist 相机
+# 每轮轨迹视频录制：单帧 = DROID 三路相机 + 状态面板
 # ─────────────────────────────────────────────────────────────────────────────
 
 _VIDEO_FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -197,7 +197,7 @@ class EpisodeVideoRecorder:
     """把一个 episode 的多相机拼接帧攒在内存，episode 结束时写出一个 mp4。
 
     单帧布局：[各路相机按 image_keys 横向拼接 | 右侧数据面板]。
-    demo 任务即 左=head、中=wrist、右=位姿/动作/干预状态。
+    DROID 任务即两路外部相机、腕部相机、末端位姿/动作/干预状态。
 
     数据面板里的三类信息全部取自已在内存的量（obs / actions / 包装层属性），
     不额外读机器人、不跑神经网络，因此每步成本只有 cv2 绘字的亚毫秒级开销。
@@ -233,7 +233,7 @@ class EpisodeVideoRecorder:
         return " ".join(fmt.format(float(x)) for x in arr)
 
     def _build_text_panel(self, height, meta):
-        """右侧数据面板：干预状态 + 关节位姿（绝对/相对）+ 本步动作。"""
+        """右侧数据面板：干预状态 + 末端位姿（绝对/相对）+ 本步动作。"""
         panel = np.full((height, _VIDEO_PANEL_W, 3), 30, dtype=np.uint8)
         if meta is None:
             # episode 起始帧：此刻还没执行过动作，只标一个分隔
@@ -248,15 +248,14 @@ class EpisodeVideoRecorder:
             # 当前这一步的控制权归属：橙字 = 人在接管，绿字 = 策略自主
             ("HUMAN INTERVENTION" if human else "POLICY (autonomous)",
              0.58, _VC_HUMAN if human else _VC_POLICY, 2),
-            ("-- joint angle (rad) --", 0.40, _VC_DIM, 1),
-            # abs = 机器人真实关节角；rel = abs - q_reset，即策略实际看到的观测
-            ("abs " + self._fmt_vec(meta.get("joint_abs")), 0.38, _VC_TEXT, 1),
-            ("rel " + self._fmt_vec(meta.get("joint_rel")), 0.38, _VC_TEXT, 1),
+            ("-- EEF pose (m / rad) --", 0.40, _VC_DIM, 1),
+            ("abs " + self._fmt_vec(meta.get("tcp_abs")), 0.38, _VC_TEXT, 1),
+            ("rel " + self._fmt_vec(meta.get("tcp_rel")), 0.38, _VC_TEXT, 1),
             (f"gripper {float(meta.get('gripper', 0.0)):+.3f}", 0.40, _VC_TEXT, 1),
             ("-- action --", 0.40, _VC_DIM, 1),
-            # nrm = replay 动作；wire = 前 6 维为 rad 增量，第 7 维为离散指令
+            # nrm = replay 动作；delta = 按 DROID 尺度换算出的 m/rad 增量
             ("nrm " + self._fmt_vec(meta.get("action")), 0.38, _VC_TEXT, 1),
-            ("wire " + self._fmt_vec(meta.get("action_real"), "{:+.3f}"),
+            ("delta " + self._fmt_vec(meta.get("action_real"), "{:+.3f}"),
              0.38, _VC_TEXT, 1),
             (f"reward {meta.get('reward', 0)}   return "
              f"{float(meta.get('ret', 0.0)):.1f}", 0.40, _VC_DIM, 1),
@@ -400,12 +399,13 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 obs = next_obs
 
                 if done:
-                    if reward:
+                    episode_succeeded = bool(info.get("succeed", reward))
+                    if episode_succeeded:
                         dt = time.time() - start_time
                         time_list.append(dt)
                         print(dt)
 
-                    success_counter += reward
+                    success_counter += int(episode_succeeded)
                     print(reward)
                     print(f"{success_counter}/{episode + 1}")
 
@@ -474,7 +474,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     obs, _ = env.reset()
     done = False
 
-    # ─── 每轮轨迹录一个视频（单帧 = 左 head | 右 wrist）───
+    # ─── 每个 DROID session 录一个三相机视频 ───
     ep_video = EpisodeVideoRecorder(
         image_keys=config.image_keys,
         out_dir=FLAGS.episode_video_dir,
@@ -489,8 +489,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         )
     ep_video.add(obs)  # episode 起始帧（尚未执行动作，无 meta）
 
-    # 前 6 维乘 scale 还原为关节弧度 delta；第 7 维在视频中显示
-    # 真正下发的 {-1,0,1} 夹爪指令。
+    # 前 6 维乘 DROID scale 还原为 Cartesian m/rad delta；第 7 维
+    # 在视频中显示 HIL-SERL 内部的 {-1,0,1} 夹爪指令。
     _act_scale = np.asarray(getattr(env.unwrapped, "action_scale", 1.0), dtype=np.float64)
     _max_ep_len = int(getattr(env.unwrapped, "max_episode_length", 0) or 0)
 
@@ -574,9 +574,11 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             if "right" in info:
                 info.pop("right") #清除spacemouse的多余数据
 
-            # 【人类干预处理】检查是否有干预动作
-            # FrankaEnv 的 wrapper 会将人类动作写入 info["intervene_action"]
-            if "intervene_action" in info:
+            transition_valid = bool(info.get("transition_valid", True))
+
+            # DROID 在下一帧 observation 中报告上一控制步的 HIL 状态。
+            # 环境据相邻末端位姿重建人工执行的归一化 Cartesian action。
+            if transition_valid and "intervene_action" in info:
                 actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
                 if learned_single_gripper:
                     actions = _discretize_single_gripper_action(
@@ -587,43 +589,51 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     intervention_count += 1
                 already_intervened = True
             else:
+                # The adapter maps the norm-limited DROID base-frame command
+                # back into HIL-SERL's EEF frame. Store that executed semantic
+                # action rather than a raw sample the robot did not execute.
+                executed_policy_action = info.get("executed_policy_action")
+                if transition_valid and executed_policy_action is not None:
+                    actions = np.asarray(executed_policy_action).copy()
                 already_intervened = False
 
             running_return += reward
-            transition = dict(
-                observations=obs,
-                actions=actions,
-                next_observations=next_obs,
-                rewards=reward,
-                masks=1.0 - done,
-                dones=done,
-            )
-            transition = _prepare_transition_for_replay(
-                transition,
-                setup_mode=config.setup_mode,
-                gripper_deadband=gripper_deadband,
-            )
-            if learned_single_gripper:
-                if "grasp_penalty" not in info:
-                    raise RuntimeError(
-                        "single-arm learned-gripper transition is missing "
-                        "info['grasp_penalty']; check GripperPenaltyWrapper"
-                    )
-                transition["grasp_penalty"] = float(info["grasp_penalty"])
-            elif "grasp_penalty" in info:
-                transition["grasp_penalty"] = float(info["grasp_penalty"])
-            # 【写入在线缓冲区】所有 transition（包括干预和自主）写入 actor_env buffer
-            data_store.insert(transition)
-            transitions.append(copy.deepcopy(transition))
-            if already_intervened:
-                # 【写入人类干预缓冲区】仅干预 transition 写入 actor_env_intvn buffer
-                intvn_data_store.insert(transition)
-                demo_transitions.append(copy.deepcopy(transition))
+            if transition_valid:
+                transition = dict(
+                    observations=obs,
+                    actions=actions,
+                    next_observations=next_obs,
+                    rewards=reward,
+                    masks=float(info.get("bootstrap_mask", 1.0 - done)),
+                    dones=bool(done or info.get("bootstrap_mask") == 0.0),
+                )
+                transition = _prepare_transition_for_replay(
+                    transition,
+                    setup_mode=config.setup_mode,
+                    gripper_deadband=gripper_deadband,
+                )
+                if learned_single_gripper:
+                    if "grasp_penalty" not in info:
+                        raise RuntimeError(
+                            "single-arm learned-gripper transition is missing "
+                            "info['grasp_penalty']; check DroidGripperPenaltyWrapper"
+                        )
+                    transition["grasp_penalty"] = float(info["grasp_penalty"])
+                elif "grasp_penalty" in info:
+                    transition["grasp_penalty"] = float(info["grasp_penalty"])
+                # All valid transitions go to the online buffer; HIL steps are
+                # additionally copied to the intervention/demo buffer.
+                data_store.insert(transition)
+                transitions.append(copy.deepcopy(transition))
+                if already_intervened:
+                    intvn_data_store.insert(transition)
+                    demo_transitions.append(copy.deepcopy(transition))
 
             _t_buf = time.time()
             obs = next_obs
             # 本步视频帧：数据全部取自已在内存的量，不额外读机器人。
-            # actions 此时已是“实际存进 buffer 的动作”（干预时已被 intervene_action 覆盖）。
+            # actions 是实际存入 replay 的 EEF-frame 动作；前 6 维乘
+            # HIL-SERL scale 后是 EEF 系物理增量。
             _state_vec = np.asarray(next_obs["state"]).reshape(-1)
             _wire_action = np.asarray(actions, dtype=np.float64).copy()
             _wire_action[:6] *= _act_scale[:6]
@@ -633,10 +643,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 {
                     "step": getattr(env.unwrapped, "curr_path_length", 0),
                     "max_step": _max_ep_len,
-                    "joint_abs": getattr(env.unwrapped, "curr_joint_positions", None),
-                    # Gym Dict flattening is alphabetical here:
-                    # gripper_pose[0], joint_effort[1:8], joint_pose[8:15], joint_vel[15:22].
-                    "joint_rel": _state_vec[8:15],
+                    "tcp_abs": getattr(env.unwrapped, "curr_cartesian_position", None),
+                    # Alphabetical Gym Dict flattening: gripper[0], force[1:4],
+                    # pose[4:10], torque[10:13], reserved velocity[13:19].
+                    "tcp_rel": _state_vec[4:10],
                     "gripper": float(_state_vec[0]) if _state_vec.size else 0.0,
                     "action": actions,
                     "action_real": _wire_action,
@@ -692,7 +702,17 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     # 通知 learner：复位完成，可恢复训练
                     client.request("send-stats", {"control": {"actor_resetting": False}})
                     print_yellow("开始下一 episode。")
-                obs, _ = env.reset()
+                    obs, _ = env.reset()
+                elif info.get("termination_reason") == "droid_session_ended":
+                    # DROID owns physical reset and session lifecycle. Pause the
+                    # learner while reset() waits for the next client/session.
+                    client.request("send-stats", {"control": {"actor_resetting": True}})
+                    print_yellow("[DROID] 当前 session 已结束，等待下一轮首帧 observation...")
+                    obs, _ = env.reset()
+                    client.request("send-stats", {"control": {"actor_resetting": False}})
+                    print_yellow("[DROID] 新 session 已开始。")
+                else:
+                    obs, _ = env.reset()
                 ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
                 _t_reset = time.time()
 

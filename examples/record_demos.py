@@ -17,8 +17,7 @@ flags.DEFINE_integer("successes_needed", 20, "Number of successful demos to coll
 flags.DEFINE_boolean(
     "use_classifier",
     True,
-    "启用视觉奖励分类器判定成功（与人工 reward=1 为或关系）。"
-    "首次采集、分类器尚未训练时可传 --nouse_classifier 关闭。",
+    "启用视觉奖励分类器判定成功；关闭时在每个 DROID session 后人工标注。",
 )
 
 def _assert_images_valid(obs, label):
@@ -30,8 +29,6 @@ def _assert_images_valid(obs, label):
 def main(_):
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
     config = CONFIG_MAPPING[FLAGS.exp_name]()
-    # 成功判定：奖励分类器 或 人工 reward=1（二者任一成立即算成功）
-    # mark：运行中按下会强制失败；episode 结束后再次按下用于复位确认
     env = config.get_environment(
         fake_env=False,
         save_video=False,
@@ -52,64 +49,66 @@ def main(_):
         actions = np.zeros(env.action_space.sample().shape) 
         next_obs, rew, done, truncated, info = env.step(actions)
         returns += rew
-        if "intervene_action" in info:
+        transition_valid = bool(info.get("transition_valid", True))
+        if transition_valid and "intervene_action" in info:
             actions = info["intervene_action"]
-        _assert_images_valid(obs, "observations")
-        _assert_images_valid(next_obs, "next_observations")
+        if transition_valid:
+            _assert_images_valid(obs, "observations")
+            _assert_images_valid(next_obs, "next_observations")
 
-        transition = copy.deepcopy(
-            dict(
-                observations=obs,
-                actions=actions,
-                next_observations=next_obs,
-                rewards=rew,
-                masks=1.0 - done,
-                dones=done,
-                infos=info,
+            transition = copy.deepcopy(
+                dict(
+                    observations=obs,
+                    actions=actions,
+                    next_observations=next_obs,
+                    rewards=rew,
+                    masks=float(info.get("bootstrap_mask", 1.0 - done)),
+                    dones=bool(done or info.get("bootstrap_mask") == 0.0),
+                    infos=info,
+                )
             )
-        )
-        trajectory.append(transition)
+            trajectory.append(transition)
         
         pbar.set_description(f"Return: {returns}")
 
         obs = next_obs
-        if done:  # SignalTerminationWrapper 已处理 reward==1(成功)/mark==1(强制失败)/超时/分类器成功
-            # 成功判据：succeed=True 表示 reward==1 或分类器成功；mark==1 时 succeed=False
-            if info.get("succeed", False):
+        if done:
+            succeeded = bool(info.get("succeed", False))
+            if not FLAGS.use_classifier:
+                while True:
+                    label = input(
+                        "DROID demonstration outcome? [1=success, 0=discard]: "
+                    ).strip()
+                    if label in {"0", "1"}:
+                        break
+                succeeded = label == "1"
+
+            if succeeded:
                 for transition in trajectory:
                     transitions.append(copy.deepcopy(transition))
                 success_count += 1
                 pbar.update(1)
-                src = "reward" if info.get("reward", 0) == 1 else "classifier"
-                print(f"Episode SUCCESS (by {src}), saved {len(trajectory)} transitions.")
-            elif info.get("mark", 0) == 1:
-                print("Episode FORCE FAILED (by mark), trajectory discarded.")
+                source = "classifier" if FLAGS.use_classifier else "operator"
+                print(
+                    f"DROID session SUCCESS (by {source}), "
+                    f"saved {len(trajectory)} transitions."
+                )
             else:
-                print("Episode ended without success, trajectory discarded.")
+                print("DROID session ended without success; trajectory discarded.")
             trajectory = []
             returns = 0
 
-            # 等待 mark 复位确认
-            # mark==1 触发强制失败时按钮仍按下，需先等释放；
-            # reward==1 / 分类器成功 / 超时时 mark 通常为 0，等待会立即通过。
-            while env.unwrapped._read_state().get("mark", 0) != 0:
-                time.sleep(0.1)
-            # 等待 mark 1→0 信号（按下再释放）表示准备好开始下一轮
-            print("Move robot to start position, then press button to begin next episode.")
-            # 等待 mark=1（按下）
-            while True:
-                data = env.unwrapped._read_state()
-                if data.get("mark", 0) == 1:
-                    break
-                time.sleep(0.1)
-            # 等待 mark=0（释放）
-            while True:
-                data = env.unwrapped._read_state()
-                if data.get("mark", 0) == 0:
-                    break
-                time.sleep(0.1)
-
-            print("Starting next episode...")
+            if hasattr(env.unwrapped, "_read_state"):
+                # Legacy robot bridge lifecycle.
+                while env.unwrapped._read_state().get("mark", 0) != 0:
+                    time.sleep(0.1)
+                print("Move robot to start position, then press button to begin next episode.")
+                while env.unwrapped._read_state().get("mark", 0) != 1:
+                    time.sleep(0.1)
+                while env.unwrapped._read_state().get("mark", 0) != 0:
+                    time.sleep(0.1)
+            else:
+                print("[DROID] Waiting for the first observation of the next session...")
             obs, info = env.reset()
             
     if not os.path.exists("./demo_data"):

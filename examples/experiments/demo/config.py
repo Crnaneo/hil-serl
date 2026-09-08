@@ -1,87 +1,61 @@
 import os
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from serl_launcher.wrappers.serl_obs_wrappers import SERLObsWrapper
 from serl_launcher.wrappers.chunking import ChunkingWrapper
 from serl_launcher.networks.reward_classifier import load_classifier_func
 
 from experiments.config import DefaultTrainingConfig
-from experiments.demo.wrapper import (
-    CustomRobotEnv,
-    GripperPenaltyWrapper,
-    WSHumanIntervention,
-    SignalTerminationWrapper,
-    MultiCameraBinaryRewardClassifierWrapper,
+from experiments.demo.droid_env import (
+    DroidGripperPenaltyWrapper,
+    DroidPolicyServerEnv,
+    DroidRewardClassifierWrapper,
 )
 
 
 class EnvConfig:
-    """Environment configuration for WebSocket-based joint-angle robot."""
+    """DROID-driven Cartesian policy server configuration."""
 
-    # ─── WebSocket Endpoints ───
-    WS_MODE = "server"
-    STATE_URL = "ws://0.0.0.0:8765"   # State observation server (JSON + base64 images)
-    ACTION_URL = "ws://0.0.0.0:18000"  # Action sending server (msgpack)
+    # DROID connects here, receives metadata, and then repeatedly sends a
+    # msgpack_numpy observation while blocking for one policy action.
+    POLICY_SERVER_URL = os.environ.get(
+        "HIL_SERL_POLICY_SERVER_URL", "ws://0.0.0.0:8000"
+    )
+    IMAGE_SIZE = 128
 
-    # ─── Camera Mapping: env_key → server_key ───
-    # Maps internal image key names to the WebSocket server's field names
+    # All three RGB views are policy inputs, matching the multi-camera setup in
+    # HIL-SERL. DROID duplicates exterior_0 when a second exterior camera is
+    # not configured; production training should configure both cameras.
     CAMERA_MAPPING = {
-        "head": "front_camera",
-        "wrist": "wrist_camera",
+        "exterior_0": "observation/exterior_image_0_left",
+        "exterior_1": "observation/exterior_image_1_left",
+        "wrist": "observation/wrist_image_left",
     }
 
-    # ─── Episode ───
-    MAX_EPISODE_LENGTH = 150
-    DISPLAY_IMAGE = False
-    CAMERA_READY_TIMEOUT = 30.0
-    CAMERA_READY_CONSECUTIVE = 1
-    CAMERA_FRAME_RETRY_TIMEOUT = 2.0
-    WS_RETRY_DELAY = 0.2
-    WS_RETRY_LOG_INTERVAL = 2.0
-    WS_ACTION_RETRY_ON_DISCONNECT = True
+    # DROID owns the strict send-observation / wait-action / execute / sleep
+    # cadence. A connection or session boundary terminates an episode.
+    # HIL-SERL paper-compatible policy/control target. DROID must be launched
+    # with the same control_hz; the robot-side client owns the actual clock.
+    CONTROL_HZ = 10.0
+    MAX_EPISODE_LENGTH = 0
 
-    # ─── Control Rate（控制周期）───
-    # 发出动作后等待机器人执行的小延时（秒）。
-    # step() 中写法是 sleep(max(0, settle - send))，因此 send+settle 恒等于 max(settle, send)——
-    # settle 实际是 send 的缓冲垫，send 在 settle 以内的抖动被完全吸收，不额外拖长周期。
-    # 取 0.05：既覆盖机器人执行滞后，又在 125ms 周期内给 read 留出约 60ms 预算。
-    # 若发现读到的状态仍滞后于实际动作可上调，但每上调 10ms 就等量挤占 read 预算。
-    ACTION_SETTLE_DELAY = 0.06
-    # 每步末尾补齐到 1/CONTROL_HZ，保证 Δt 恒定（RL 转移函数平稳性的前提）。
-    # None 表示沿用 CustomRobotEnv 构造参数 hz（当前为 10）。
-    #
-    # 为什么从 10Hz 降到 8Hz（依据 5215 步实测）：
-    #   env 内部耗时 p50 已达 110.7ms，本身就超出 10Hz 的 100ms 预算；
-    #   实测周期落在 100±3ms 的仅 32.5%，guard 补齐量为 0 的步占 74.8%（守卫形同失效），
-    #   排除复位停顿后的实际均频只有 5.74Hz。
-    #   名义 10Hz 而实际 5.74Hz 且 CV=0.631，比诚实地钉死在 8Hz 更伤 critic：
-    #   同一 joint_delta 在 100ms 与 315ms(p90) 下产生的状态变化差约 3 倍，
-    #   转移函数不平稳会让 critic 退化成预测均值（表现为 predicted_qs 饱和成直线）。
-    #   8Hz=125ms 的预算分配：pre 0.2 + max(settle,send) 50 + read ~60 + obs 1 + actor 侧 10.7。
-    # 若把 CONTROL_HZ 调到 20，需同步把 ACTION_SCALE 减半、MAX_EPISODE_LENGTH 加倍。
-    # 降到 8Hz 无需改 ACTION_SCALE（delta 是位置增量，执行到位即停，不随周期缩放）；
-    # MAX_EPISODE_LENGTH 仍为 100 步，墙钟时长由 10s 变为 12.5s，步数语义不变。
-    CONTROL_HZ = 10
-    ENFORCE_CONTROL_PERIOD = True
-    # 每隔多少步打印一次 [RATE] 实测控制频率与分段耗时（<=0 关闭）
-    RATE_LOG_INTERVAL = 50
-    # 训练时保留诊断输出；奖励器数据/演示采集会在 get_environment() 中关闭。
-    DIAGNOSTIC_CONSOLE_LOG_ENABLED = True
-    # 分段耗时明细是否写 CSV 文件（控制台仍打印均值）
-    TIMING_LOG_ENABLED = True
-    # CSV 输出目录（相对启动目录）：env_rate_*.csv 与 actor_timing_*.csv 均在此
-    TIMING_LOG_DIR = "timing_logs"
-    # 复用上一步末尾的状态来判断 follow_mode/mark，省掉每步一次多余的 get 往返。
-    # 代价：人工接管的判定延迟一帧（约一个控制周期）。
-    REUSE_STATE_FOR_FOLLOW_MODE = True
+    # HIL-SERL's normalized EEF-frame action scale. These conservative values
+    # match the original RAM-insertion setup and stay below DROID saturation.
+    HIL_SERL_TRANSLATION_DELTA_SCALE = 0.01  # metres per policy step
+    HIL_SERL_ROTATION_DELTA_SCALE = 0.06     # radians per policy step
 
-    # ─── Action Scaling ───
-    # 前 6 维 SAC 输出 [-1,1] 比例，乘以该 scale 还原为关节角 delta。
-    # 第 7 维由夹爪 DQN 输出 {-1,0,1}，作为离散目标指令原样发送，
-    # 不再乘 0.15。机器人端必须将其解释为闭合/保持/张开，而非关节增量。
-    ACTION_SCALE = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1], dtype=np.float64)
+    # RobotIKSolver constraints in droid-infra. The adapter divides physical
+    # base-frame deltas by these values before sending normalized DROID actions.
+    # DROID's IK uses these fixed conversion quanta (nominal internal rate
+    # 15 Hz => 1.125 m/s and 2.25 rad/s at full normalized command).
+    DROID_TRANSLATION_DELTA_SCALE = 0.075  # metres at |DROID action|=1
+    DROID_ROTATION_DELTA_SCALE = 0.15      # radians at |DROID action|=1
+
+    # Express pose relative to the first observation in each DROID session,
+    # as in HIL-SERL's ego-centric proprioceptive representation.
+    RELATIVE_POSE = True
+    GRIPPER_MOTION_DEADBAND = 0.01
 
     # Hybrid SAC 的夹爪 DQN 只接受 {-1, 0, 1}（闭合/保持/张开）。
     # 人工接管和旧 demo 的第 7 维按符号解释：<0 闭合，=0 保持，>0 张开。
@@ -89,25 +63,12 @@ class EnvConfig:
     GRIPPER_OPEN_THRESHOLD = 0.9
     GRIPPER_PENALTY = -0.02
 
-    # ─── Joint Workspace Limit（关节空间立方体限制）───
-    # 用两个对角顶点（6 维关节旋转角，弧度）定义机械臂允许的活动区域。
-    # step() 发送动作前会预测“当前关节角 + delta”，若超出该区域则裁剪 delta，
-    # 保证机器人只在立方体内移动（夹爪维不受限）。
-    # ⚠️ 请按实际任务空间修改（可用 demo 数据统计各关节范围后留裕量）。
-    JOINT_SPACE_LOW = np.array(
-        [-0.85,-2.05,-0.2,-0.8,-1.9,-0.8], dtype=np.float64
-    )
-    JOINT_SPACE_HIGH = np.array(
-        [0.85,3.14,1.8,0.8,2.35,0.8], dtype=np.float64
-    )
-    JOINT_SPACE_CLIP_ENABLED = True
-
 
 class TrainConfig(DefaultTrainingConfig):
-    image_keys = ["head", "wrist"]
-    classifier_keys = ["head", "wrist"]
-    proprio_keys = ["joint_pose", "joint_vel", "joint_effort", "gripper_pose"]
-    # state dim: 7 + 7 + 7 + 1 = 22
+    image_keys = ["exterior_0", "exterior_1", "wrist"]
+    classifier_keys = ["exterior_0", "exterior_1", "wrist"]
+    proprio_keys = ["tcp_pose", "tcp_vel", "tcp_force", "tcp_torque", "gripper_pose"]
+    # state dim: pose 6 + zero-reserved twist 6 + force 3 + torque 3 + gripper 1 = 19
 
     buffer_period = 200        # 落盘频率（调小以减少崩溃/重启时的数据丢失）
     checkpoint_period = 1000   # 检查点存储频率：到点只挂起，实际落盘推迟到下一次人工复位窗口
@@ -117,11 +78,10 @@ class TrainConfig(DefaultTrainingConfig):
     gripper_action_deadband = EnvConfig.GRIPPER_ACTION_DEADBAND
     gripper_open_threshold = EnvConfig.GRIPPER_OPEN_THRESHOLD
     gripper_penalty = EnvConfig.GRIPPER_PENALTY
-    # Gym Dict flatten 后的 state 布局：gripper[0], effort[1:8],
-    # joint_pose[8:15], joint_vel[15:22]。旧人工示范载入时用该区间的
-    # obs/next_obs 差分修复历史上的 t0->t2 动作错配。
-    intervention_joint_pose_slice = (8, 15)
-    intervention_action_scale = EnvConfig.ACTION_SCALE
+    # DROID's previous-step HIL label lets DroidPolicyServerEnv reconstruct the
+    # executed Cartesian intervention from consecutive end-effector poses.
+    intervention_joint_pose_slice = None
+    intervention_action_scale = None
 
     def get_environment(
         self,
@@ -130,31 +90,13 @@ class TrainConfig(DefaultTrainingConfig):
         classifier=False,
         data_collection=False,
     ):
-        env_config = EnvConfig()
-
-        # 奖励器数据和人工演示应忠实记录实机动作：不按关节空间边界修正
-        # 零动作/策略动作，也不在屏幕上打印高频诊断信息。人工动作仍按
-        # raw_joint_delta / ACTION_SCALE 保存，超过 [-1, 1] 时保持原始比例。
-        if data_collection:
-            env_config.DIAGNOSTIC_CONSOLE_LOG_ENABLED = False
-            env_config.JOINT_SPACE_CLIP_ENABLED = False
-
-        # 底层机器人环境 (WebSocket通信)
-        env = CustomRobotEnv(
+        # DROID owns the robot and cameras. This process is only the passive
+        # policy server and Gym transition assembler.
+        env = DroidPolicyServerEnv(
             fake_env=fake_env,
             save_video=save_video,
-            config=env_config,
+            config=EnvConfig(),
         )
-
-        # 人工干预层 (仅真实环境)
-        if not fake_env:
-            env = WSHumanIntervention(env)
-
-            # WebSocket 人工终止信号：
-            # reward==1 表示成功并给予终止奖励；mark==1 表示强制失败终止。
-            # 必须位于 WSHumanIntervention 外层，才能读取其写入 info 的最新信号；
-            # 同时位于视觉分类器内层，使 mark 强制失败不会被分类器改判为成功。
-            env = SignalTerminationWrapper(env)
 
         # 观测重组: state dict → flat vector, images提升到顶层
         env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)
@@ -180,14 +122,13 @@ class TrainConfig(DefaultTrainingConfig):
                 logit = classifier_func(obs)
                 return int(sigmoid(logit).item() > 0.8)
 
-            env = MultiCameraBinaryRewardClassifierWrapper(env, reward_func)
+            env = DroidRewardClassifierWrapper(env, reward_func)
 
         # 与 usb_pickup_insertion 等原生 learned-gripper 任务一致：
         # DQN 的即时奖励 = 任务奖励 + 夹爪切换惩罚。
-        env = GripperPenaltyWrapper(
+        env = DroidGripperPenaltyWrapper(
             env,
-            penalty=env_config.GRIPPER_PENALTY,
-            open_threshold=env_config.GRIPPER_OPEN_THRESHOLD,
+            penalty=EnvConfig.GRIPPER_PENALTY,
         )
 
         return env
