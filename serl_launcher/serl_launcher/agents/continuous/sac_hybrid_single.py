@@ -410,18 +410,21 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
 
         return self.replace(state=new_state), info
 
-    @partial(jax.jit, static_argnames=("argmax"))
+    @partial(jax.jit, static_argnames=("argmax", "return_diagnostics"))
     def sample_actions(
         self,
         observations: Data,
         *,
         seed: Optional[PRNGKey] = None,
         argmax: bool = False,
+        return_diagnostics: bool = False,
         **kwargs,
     ) -> jnp.ndarray:
         """
         Sample actions from the policy network, **using an external RNG** (or approximating the argmax by the mode).
         The internal RNG will not be updated.
+        return_diagnostics also returns the pre-squash Gaussian mu/sigma and
+        deterministic action from this forward pass, without changing sampling.
         """
 
         dist = self.forward_policy(observations, rng=seed, train=False)
@@ -437,7 +440,22 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         grasp_action = grasp_q_values.argmax(axis=-1)
         grasp_action = grasp_action - 1 # Mapping back to {-1, 0, 1}
 
-        return jnp.concatenate([ee_actions, grasp_action[..., None]], axis=-1)
+        actions = jnp.concatenate([ee_actions, grasp_action[..., None]], axis=-1)
+        if return_diagnostics:
+            # Read the underlying Gaussian; tanh(std) is not the standard
+            # deviation of the squashed distribution. No second forward pass.
+            base = dist.distribution if isinstance(dist, distrax.Transformed) else dist
+            return actions, {
+                "mu": base.mean(),
+                "sigma": base.stddev(),
+                "mode": dist.mode(),
+            }
+        return actions
+
+    def sample_actions_with_diagnostics(self, observations, *, seed, argmax=False):
+        return self.sample_actions(
+            observations, seed=seed, argmax=argmax, return_diagnostics=True
+        )
 
     @classmethod
     def create(

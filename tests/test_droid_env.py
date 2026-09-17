@@ -1,14 +1,17 @@
+import json
 import queue
 import socket
 import threading
 import time
 import unittest
 
+import gymnasium as gym
 import numpy as np
 import websockets.sync.client
 from scipy.spatial.transform import Rotation
 
 from experiments.demo.droid_env import (
+    DroidLocalHorizonWrapper,
     DroidPolicyServerEnv,
     _PolicyRequest,
     pack_message,
@@ -66,6 +69,17 @@ class _Config:
 
 
 class DroidPolicyServerEnvTest(unittest.TestCase):
+    def test_metadata_is_json_serializable_after_msgpack_round_trip(self):
+        env = DroidPolicyServerEnv(fake_env=True, config=_Config())
+        metadata = unpack_message(pack_message(env._server_metadata()))
+        decoded = json.loads(json.dumps(metadata, sort_keys=True))
+        self.assertEqual(decoded, metadata)
+        self.assertIsInstance(decoded["policy_to_droid_scale"], list)
+        np.testing.assert_allclose(
+            decoded["policy_to_droid_scale"],
+            [0.01 / 0.075] * 3 + [0.06 / 0.15] * 3,
+        )
+
     def test_msgpack_numpy_compatible_round_trip(self):
         source = {
             "image": np.arange(18, dtype=np.uint8).reshape(2, 3, 3),
@@ -74,6 +88,56 @@ class DroidPolicyServerEnvTest(unittest.TestCase):
         decoded = unpack_message(pack_message(source))
         np.testing.assert_array_equal(decoded["image"], source["image"])
         np.testing.assert_array_equal(decoded["state"], source["state"])
+
+    def test_tcp_vel_missing_falls_back_to_zeros(self):
+        # Old DROID backends omit both wire keys; the adapter must not raise
+        # and must keep the placeholder at exact zeros.
+        env = DroidPolicyServerEnv(fake_env=True, config=_Config())
+        obs = env._construct_obs(
+            _protocol_obs("s", np.zeros(6), 0.5, 0)  # no tcp_vel key
+        )
+        np.testing.assert_array_equal(obs["state"]["tcp_vel"], np.zeros(6))
+
+    def test_tcp_vel_rotates_base_to_ee_frame(self):
+        # Wire velocity is base-frame [v (m/s), w (rad/s)]. The adapter must
+        # rotate both components with the inverse of the current absolute EE
+        # orientation, matching upstream HIL-SERL's RelativeFrame convention.
+        pose = np.asarray([0.1, -0.2, 0.3, 0.2, -0.1, 0.4])
+        vel_base = np.asarray([0.05, -0.03, 0.02, 0.1, -0.2, 0.15])
+        env = DroidPolicyServerEnv(fake_env=True, config=_Config())
+        env._reset_pose = pose.copy()  # disable relative-pose shift for clarity
+        obs = env._construct_obs(
+            _protocol_obs("s", pose, 0.5, 0, tcp_vel=vel_base)
+        )
+        rotation = Rotation.from_euler("xyz", pose[3:])
+        expected = np.concatenate(
+            [
+                rotation.inv().apply(vel_base[:3]),
+                rotation.inv().apply(vel_base[3:]),
+            ]
+        ).astype(np.float32)
+        np.testing.assert_allclose(obs["state"]["tcp_vel"], expected, atol=1e-6)
+
+        # A velocity aligned with an EE-frame axis stays invariant in that
+        # frame: pick v_base = R * x_hat, expect v_ee = [1, 0, 0] * |v|.
+        pose_identity = np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        v_base = np.asarray([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        env2 = DroidPolicyServerEnv(fake_env=True, config=_Config())
+        env2._reset_pose = pose_identity.copy()
+        obs2 = env2._construct_obs(
+            _protocol_obs("s", pose_identity, 0.5, 0, tcp_vel=v_base)
+        )
+        np.testing.assert_allclose(
+            obs2["state"]["tcp_vel"], [2.0, 0, 0, 0, 0, 0], atol=1e-6
+        )
+
+    def test_tcp_vel_invalid_shape_raises(self):
+        env = DroidPolicyServerEnv(fake_env=True, config=_Config())
+        bad_obs = _protocol_obs(
+            "s", np.zeros(6), 0.5, 0, tcp_vel=np.zeros(3)
+        )
+        with self.assertRaises(ValueError):
+            env._construct_obs(bad_obs)
 
     def _step_protocol(self, current, following):
         env = DroidPolicyServerEnv(fake_env=True, config=_Config())
@@ -242,6 +306,7 @@ class DroidPolicyServerEnvTest(unittest.TestCase):
 
             with ws:
                 metadata = unpack_message(ws.recv())
+                self.assertEqual(json.loads(json.dumps(metadata, sort_keys=True)), metadata)
                 self.assertEqual(metadata["action_shape"], [1, 7])
                 self.assertEqual(metadata["image_resolution"], [32, 32])
                 self.assertEqual(metadata["control_hz"], 10.0)
@@ -252,11 +317,25 @@ class DroidPolicyServerEnvTest(unittest.TestCase):
                 )
 
                 pose0 = np.asarray([0, 0, 0, 0, 0, np.pi / 2], dtype=np.float32)
-                ws.send(pack_message(_protocol_obs("episode-a", pose0, 0.2, 0,
-                    hil_action=[0.0025, 0.005, 0, 0, 0.03, 0], hil_action_valid=True)))
+                vel0 = np.asarray([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                ws.send(pack_message(
+                    _protocol_obs(
+                        "episode-a", pose0, 0.2, 0, tcp_vel=vel0,
+                        hil_action=[0.0025, 0.005, 0, 0, 0.03, 0],
+                        hil_action_valid=True,
+                    )
+                ))
                 obs0, info0 = env.reset()
                 self.assertEqual(info0["session_id"], "episode-a")
-                np.testing.assert_array_equal(obs0["state"]["tcp_vel"], np.zeros(6))
+                rotation0 = Rotation.from_euler("xyz", pose0[3:])
+                np.testing.assert_allclose(
+                    obs0["state"]["tcp_vel"],
+                    np.concatenate([
+                        rotation0.inv().apply(vel0[:3]),
+                        rotation0.inv().apply(vel0[3:]),
+                    ]).astype(np.float32),
+                    atol=1e-6,
+                )
                 self.assertEqual(set(obs0["images"]), {"exterior_0", "exterior_1", "wrist"})
 
                 result_holder = {}
@@ -286,8 +365,10 @@ class DroidPolicyServerEnvTest(unittest.TestCase):
                 pose1 = np.concatenate(
                     [base_translation_delta, next_rotation.as_euler("xyz")]
                 ).astype(np.float32)
-                ws.send(pack_message(_protocol_obs("episode-a", pose1, 0.8, 1,
-                    hil_action=np.zeros(6), hil_action_valid=False)))
+                ws.send(pack_message(_protocol_obs(
+                    "episode-a", pose1, 0.8, 1,
+                    hil_action=np.zeros(6), hil_action_valid=False,
+                )))
                 thread.join(timeout=3.0)
                 self.assertFalse(thread.is_alive())
                 obs1, _, done, _, info1 = result_holder["value"]
@@ -321,6 +402,64 @@ class DroidPolicyServerEnvTest(unittest.TestCase):
                 self.assertFalse(terminal_info["transition_valid"])
         finally:
             env.close()
+
+
+class _CountingEnv(gym.Env):
+    """Expose curr_path_length the way DroidPolicyServerEnv does."""
+
+    def __init__(self, terminate_at=None):
+        super().__init__()
+        self.curr_path_length = 0
+        self.terminate_at = terminate_at
+
+    def step(self, action):
+        self.curr_path_length += 1
+        terminated = self.terminate_at == self.curr_path_length
+        info = {"transition_valid": True}
+        if terminated:
+            info["termination_reason"] = "stub_session_ended"
+        return np.zeros(1, dtype=np.float32), 0.0, terminated, False, info
+
+    def reset(self, **kwargs):
+        self.curr_path_length = 0
+        return np.zeros(1, dtype=np.float32), {}
+
+
+class DroidLocalHorizonWrapperTest(unittest.TestCase):
+    def test_terminates_after_local_horizon(self):
+        env = DroidLocalHorizonWrapper(_CountingEnv(), max_episode_length=3)
+        env.reset()
+        for _ in range(2):
+            _, _, terminated, truncated, _ = env.step(
+                np.zeros(1, dtype=np.float32)
+            )
+            self.assertFalse(terminated)
+            self.assertFalse(truncated)
+        _, _, terminated, truncated, info = env.step(
+            np.zeros(1, dtype=np.float32)
+        )
+        self.assertTrue(terminated)
+        self.assertFalse(truncated)
+        self.assertEqual(info["termination_reason"], "local_horizon_reached")
+        self.assertTrue(info["local_horizon_reached"])
+
+    def test_zero_horizon_never_terminates(self):
+        env = DroidLocalHorizonWrapper(_CountingEnv(), max_episode_length=0)
+        env.reset()
+        for _ in range(10):
+            _, _, terminated, _, _ = env.step(np.zeros(1, dtype=np.float32))
+            self.assertFalse(terminated)
+
+    def test_does_not_override_inner_termination(self):
+        env = DroidLocalHorizonWrapper(
+            _CountingEnv(terminate_at=2), max_episode_length=10
+        )
+        env.reset()
+        env.step(np.zeros(1, dtype=np.float32))
+        _, _, terminated, _, info = env.step(np.zeros(1, dtype=np.float32))
+        self.assertTrue(terminated)
+        self.assertEqual(info["termination_reason"], "stub_session_ended")
+        self.assertNotIn("local_horizon_reached", info)
 
 
 if __name__ == "__main__":

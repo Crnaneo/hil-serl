@@ -252,7 +252,7 @@ class DroidPolicyServerEnv(gym.Env):
             "policy_rotation_delta_scale_rad": self.policy_rotation_delta_scale,
             "translation_delta_scale_m": self.translation_delta_scale,
             "rotation_delta_scale_rad": self.rotation_delta_scale,
-            "policy_to_droid_scale": self.policy_to_droid_scale.astype(np.float32),
+            "policy_to_droid_scale": self.policy_to_droid_scale.astype(np.float32).tolist(),
             "control_hz": self.hz,
             "control_period_ms": 1000.0 / self.hz,
             "exec_horizon": 1,
@@ -334,6 +334,23 @@ class DroidPolicyServerEnv(gym.Env):
                 return value
         raise KeyError(f"DROID observation is missing all aliases: {keys}")
 
+    @staticmethod
+    def _optional_vector(observation, keys, size):
+        """Read an optional numeric vector; return None when no alias exists.
+
+        Present-but-invalid values (wrong shape, non-finite) still raise so a
+        partially upgraded backend cannot silently degrade the observation.
+        """
+        for key in keys:
+            if key in observation:
+                value = np.asarray(observation[key], dtype=np.float32).reshape(-1)
+                if value.shape != (size,):
+                    raise ValueError(f"{key} must have shape ({size},), got {value.shape}")
+                if not np.all(np.isfinite(value)):
+                    raise ValueError(f"{key} contains non-finite values")
+                return value
+        return None
+
     def _image(self, observation, wire_key):
         aliases = (wire_key, wire_key.replace("observation/", "video."))
         image = None
@@ -391,6 +408,28 @@ class DroidPolicyServerEnv(gym.Env):
             ),
             6,
         )
+        # Measured TCP velocity from the updated DROID stack: base-frame
+        # [v (m/s), w (rad/s)] at the same EE reference point as pose. Rotate
+        # both components into the current EE frame, matching upstream
+        # HIL-SERL's RelativeFrame convention (velocity lives in the EE
+        # frame, unlike relative pose which uses the reset frame). Older
+        # backends omit both wire keys; the wire protocol does not fabricate
+        # zeros, so this local fallback is the explicit missing-data policy.
+        tcp_vel_base = self._optional_vector(
+            protocol_obs,
+            ("observation/tcp_vel", "state.tcp_vel"),
+            6,
+        )
+        if tcp_vel_base is not None:
+            rotation_base_ee = Rotation.from_euler("xyz", pose[3:])
+            tcp_vel = np.concatenate(
+                [
+                    rotation_base_ee.inv().apply(tcp_vel_base[:3].astype(np.float64)),
+                    rotation_base_ee.inv().apply(tcp_vel_base[3:].astype(np.float64)),
+                ]
+            ).astype(np.float32)
+        else:
+            tcp_vel = np.zeros(6, dtype=np.float32)
         images = {
             name: self._image(protocol_obs, wire_key)
             for name, wire_key in self.camera_mapping.items()
@@ -401,9 +440,7 @@ class DroidPolicyServerEnv(gym.Env):
         return {
             "state": {
                 "tcp_pose": self._relative_cartesian_pose(pose),
-                # DROID does not expose an end-effector twist yet. Keep the
-                # field and its network shape stable for a future real signal.
-                "tcp_vel": np.zeros(6, dtype=np.float32),
+                "tcp_vel": tcp_vel,
                 "tcp_force": wrench[:3].astype(np.float32),
                 "tcp_torque": wrench[3:].astype(np.float32),
                 "gripper_pose": np.array([self.curr_gripper_position], dtype=np.float32),
@@ -419,23 +456,6 @@ class DroidPolicyServerEnv(gym.Env):
                 f"observation/hil_mode_code must have shape (1,), got {value.shape}"
             )
         return int(value[0] >= 0.5)
-
-    @staticmethod
-    def _optional_vector(observation, keys, size):
-        """Read an optional numeric vector; return None when no alias exists.
-
-        Present-but-invalid values (wrong shape, non-finite) still raise so a
-        partially upgraded backend cannot silently degrade the observation.
-        """
-        for key in keys:
-            if key in observation:
-                value = np.asarray(observation[key], dtype=np.float32).reshape(-1)
-                if value.shape != (size,):
-                    raise ValueError(f"{key} must have shape ({size},), got {value.shape}")
-                if not np.all(np.isfinite(value)):
-                    raise ValueError(f"{key} contains non-finite values")
-                return value
-        return None
 
     def _hil_action_label(self, protocol_obs):
         """Read the same-step label; (None, None) means a legacy client."""
@@ -602,8 +622,14 @@ class DroidPolicyServerEnv(gym.Env):
         raise RuntimeError("DROID policy server has been closed")
 
     def reset(self, **kwargs):
-        del kwargs
-        request, _ = self._next_request(current=None)
+        options = kwargs.get("options") or {}
+        if options.get("reuse_pending_request") and self._current_request is not None:
+            # A keyboard-ended episode leaves the next observation awaiting
+            # its action. Rebase at the latest reset frame without deadlocking
+            # by waiting for a request that DROID cannot send yet.
+            request = self._current_request
+        else:
+            request, _ = self._next_request(current=None)
         self._current_request = request
         self._current_protocol_obs = request.observation
         initial_pose = self._require_vector(
@@ -672,9 +698,8 @@ class DroidPolicyServerEnv(gym.Env):
         self._current_protocol_obs = next_protocol_obs
         self._current_obs = next_obs
         # DROID owns episode timing and lifecycle. A connection/session boundary
-        # is the authoritative terminal signal; max_episode_length is diagnostic.
-        if self.max_episode_length > 0 and self.curr_path_length == self.max_episode_length:
-            info["local_horizon_reached"] = True
+        # is the authoritative terminal signal; the local step horizon is
+        # enforced by DroidLocalHorizonWrapper above KeyboardSignalWrapper.
         return copy.deepcopy(next_obs), 0, False, False, info
 
     def close(self):
@@ -699,6 +724,43 @@ class DroidPolicyServerEnv(gym.Env):
             self._server.shutdown()
         if self._server_thread is not None:
             self._server_thread.join(timeout=2.0)
+
+
+class DroidLocalHorizonWrapper(gym.Wrapper):
+    """Terminate an episode after ``max_episode_length`` steps.
+
+    DROID owns the robot-side session lifecycle, but a local horizon is still
+    needed as the timeout backstop: without it an episode that never triggers
+    the classifier, Space, or Shift runs indefinitely. The timeout step is a
+    normal transition that ends with done=True and no bootstrap, matching the
+    legacy Franka wrapper (``curr_path_length >= max_episode_length``) and the
+    historical demo-data semantics.
+
+    This wrapper MUST be applied above KeyboardSignalWrapper: the terminal
+    signal must originate from this layer so KeyboardSignalWrapper._boundary
+    stays False and its reset pump keeps answering the pending DROID request
+    with zero actions. Below KeyboardSignalWrapper the termination would set
+    _boundary=True and the pump would block in reset() waiting for a request
+    that DROID cannot send until the pending one is answered (deadlock).
+    """
+
+    def __init__(self, env, max_episode_length):
+        super().__init__(env)
+        self.max_episode_length = int(max_episode_length)
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        if (
+            not terminated
+            and not truncated
+            and self.max_episode_length > 0
+            and getattr(self.env.unwrapped, "curr_path_length", 0)
+            >= self.max_episode_length
+        ):
+            terminated = True
+            info["local_horizon_reached"] = True
+            info["termination_reason"] = "local_horizon_reached"
+        return observation, reward, terminated, truncated, info
 
 
 class DroidGripperPenaltyWrapper(gym.Wrapper):
@@ -729,7 +791,7 @@ class DroidGripperPenaltyWrapper(gym.Wrapper):
 
 
 class DroidRewardClassifierWrapper(gym.Wrapper):
-    """Compute sparse rewards while leaving episode lifecycle to DROID."""
+    """Classifier OR manual success; mark failure takes precedence."""
 
     def __init__(self, env, reward_classifier_func):
         super().__init__(env)
@@ -744,13 +806,15 @@ class DroidRewardClassifierWrapper(gym.Wrapper):
 
     def step(self, action):
         observation, reward, terminated, truncated, info = self.env.step(action)
+        if terminated and not info.get("succeed", False):
+            return observation, reward, terminated, truncated, info
         if info.get("transition_valid", True):
             classified_success = bool(self.reward_classifier_func(observation))
-            # Emit the sparse terminal reward once. DROID remains responsible
-            # for ending the physical rollout, so the control connection stays
-            # alive while this transition gets a zero bootstrap mask.
-            reward = int(classified_success and not self.episode_succeeded)
-            self.episode_succeeded = self.episode_succeeded or classified_success
-            info["bootstrap_mask"] = 0.0 if reward else 1.0
+            reward = int(classified_success or info.get("reward", 0) == 1)
+            self.episode_succeeded = bool(reward)
+            terminated = terminated or bool(reward)
+            info["bootstrap_mask"] = 0.0 if terminated else 1.0
+        else:
+            self.episode_succeeded = bool(info.get("succeed", False))
         info["succeed"] = self.episode_succeeded
         return observation, reward, terminated, truncated, info

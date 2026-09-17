@@ -8,8 +8,8 @@ HIL-SERL owns inference, reward inference, replay buffers, and learning.
 
 The control path is strictly serialized:
 
-1. DROID captures `obs_t` and attaches same-step `hil_action` /
-   `hil_action_valid` before sending the policy request.
+1. DROID captures `obs_t`; the updated EEF HIL client computes its same-step
+   `hil_action`/`hil_action_valid` before pushing the observation.
 2. DROID blocks waiting for an action.
 3. HIL-SERL converts the observation and runs the current policy.
 4. HIL-SERL returns one action with shape `(1, 7)`.
@@ -40,6 +40,10 @@ frame encoded with the same ndarray representation as
 `openpi_client.msgpack_numpy`. It advertises 128×128 images, a one-step
 execution horizon, and a `(1, 7)` Cartesian action.
 
+握手 metadata 必须在 MessagePack 解码后可直接进行 JSON 序列化，因为 PC2
+会将它写入 rollout 元数据。`policy_to_droid_scale` 使用六元素数值列表；
+观测和动作仍使用 NumPy 数组及原有 MessagePack 编码。
+
 Each DROID request must contain:
 
 - `endpoint`: fixed string `"action"`
@@ -53,9 +57,19 @@ Each DROID request must contain:
 - `hil_action_valid` / `observation/hil_action_valid`: bool `(1,)`, same-step
   intervention validity; older clients omit both pairs (missing HIL labels are
   excluded from replay, as described below)
+- `observation/tcp_vel`: optional `(6,)`, base-frame `[vx, vy, vz, wx, wy, wz]`
+  in m/s and rad/s (alias `state.tcp_vel`); older backends omit this key
 - `observation/exterior_image_0_left`: RGB uint8
 - `observation/exterior_image_1_left`: RGB uint8
 - `observation/wrist_image_left`: RGB uint8
+
+Since 2026-09-15, the updated DROID Franky/PC2 stack also sends
+`observation/tcp_vel`: float32 `(6,)`, `[vx, vy, vz, wx, wy, wz]` in the robot
+base frame, with units m/s and rad/s. The main evaluation client also sends
+the alias `state.tcp_vel`. Older backends omit both keys when no measurement
+is available; missing data is not replaced by a zero measurement on the wire.
+These are currently additional wire fields, not required inputs of this
+repository's adapter; see the integration status below.
 
 The response is:
 
@@ -123,7 +137,9 @@ The policy receives three 128×128 RGB images and a 19-dimensional
 proprioceptive vector:
 
 - end-effector pose: 6 values;
-- end-effector twist: 6 reserved values, currently all zero;
+- end-effector twist: 6 values, now filled from the DROID wire field
+  `observation/tcp_vel` (or `state.tcp_vel`) and rotated into the current
+  EE frame; older backends that omit both keys receive a zero placeholder;
 - force: 3 values;
 - torque: 3 values;
 - gripper position: 1 value.
@@ -133,6 +149,42 @@ DROID session. Relative translation is expressed in the reset frame and
 relative rotation is XYZ Euler, matching the ego-centric intent of HIL-SERL.
 Force and torque retain the coordinate frame and tare behavior of the DROID
 request.
+
+### Measured TCP velocity: DROID support and adapter status
+
+The DROID NUC server now computes measured velocity using Franky's official
+Franka model, matching upstream HIL-SERL's base-environment calculation:
+
+```python
+state = robot.state
+jacobian = robot.model.zero_jacobian(franky.Frame.EndEffector, state)  # (6, 7)
+tcp_vel_base = jacobian @ np.asarray(state.dq)
+```
+
+The Jacobian and measured joint velocities use the same state snapshot. The
+reference point is the configured EE origin used by DROID's existing
+`cartesian_position`, including its configured tool transform. The last three
+values are physical angular velocity, not Euler-angle derivatives. There is
+no action normalization, pose differencing, control-rate scaling, or extra
+filtering in this calculation.
+
+The field travels through these paths:
+
+| Layer | Field |
+|---|---|
+| DROID raw observation / HTTP `robot_state` | `robot_state.tcp_vel` |
+| Recorded HDF5 | `observation/robot_state/tcp_vel` |
+| Main PC2 policy request | `observation/tcp_vel`, alias `state.tcp_vel` |
+| HIL-SERL adapter output | `state.tcp_vel`, rotated into the current EE frame |
+
+**Integration status:** `examples/experiments/demo/droid_env.py::_construct_obs`
+reads `observation/tcp_vel` (or `state.tcp_vel`) via `_optional_vector`, rotates
+both the linear and angular components with the inverse of the current absolute
+EE orientation, and emits the result as `state.tcp_vel`. Older backends that
+omit both keys get an explicit local zero fallback. The observation dimension
+remains 19; replacing the zero placeholder changes the input distribution seen
+by existing checkpoints, so training runs that mix pre/post-fix replay data
+should be avoided.
 
 ### HIL 动作标签 `hil_action`（DROID 侧新增，2026-09-17）
 
@@ -310,15 +362,46 @@ does not provide a hard real-time guarantee or catch up afterward.
 
 ## Episode and reward lifecycle
 
-DROID owns physical episode start/end. A WebSocket connection change or a new
-`session_id` ends the HIL-SERL episode. The final command of a disconnected
-session has no `next_observation`, so it is deliberately not inserted into
-replay.
+键盘输入沿用旧版 `reward` / `mark` 字段的处理语义。按键在运行
+HIL-SERL 采集脚本或 actor 的电脑上监听（使用 `pynput`，需要可用的桌面
+键盘监听环境；learner 的 fake environment 不启动监听）：
 
-The reward classifier runs on HIL-SERL. Its first positive detection in a
-session emits reward 1 with bootstrap mask 0. It doesn't close the DROID
-connection; DROID remains responsible for safely ending and resetting the
-physical rollout.
+- **空格**：相当于 `reward=1`，当前 episode 成功结束，终止奖励为 1。
+- **左或右 Shift**：相当于 `mark=1`，当前 episode 强制失败。
+  同一步同时收到空格和 Shift 时，强制失败优先。
+- **本地步数上限**：episode 达到 `MAX_EPISODE_LENGTH`（demo 任务 150 步）后
+  以 failure 终止，等价旧 Franka 设置下的超时终止。该终止由
+  `DroidLocalHorizonWrapper` 在 `KeyboardSignalWrapper` 之上强制执行；复位
+  期间 DROID 会话继续收到零动作，会话本身不受影响。
+- **复位确认**：episode 结束后，人工将机械臂和物体复位，再重新按下并
+  释放空格开始下一轮。结束本轮时按住的空格不会同时确认复位，确认复位
+  的空格也不会被计作下一轮成功。
+
+视觉分类器仍在 HIL-SERL 运行，成功概率超过 0.8 时也会成功结束 episode，
+与空格成功信号为或关系；Shift 强制失败优先于分类器。
+
+演示录制只保存成功轨迹，失败轨迹丢弃。真实训练仍逐步写入全部有效
+transition，包括失败轨迹；人工干预步骤还会写入 intervention buffer。
+分类器数据采集沿用逐帧标签：空格触发的当前帧为正样本，其他有效帧为
+负样本，不再在 session 结束后输入标签或批量标注尾部帧。
+
+仅在 `record_success_fail.py` 奖励分类器数据采集中，按 **1** 暂停保存正/负
+样本，按 **2** 恢复采集。暂停期间仍更新观测、保持 DROID 通信，空格成功、
+Shift 失败及空格复位照常生效；恢复后从新的控制步开始保存样本。暂停中的
+空格成功帧会被丢弃（进度条会告警且不计数），需恢复后重新标记。样本在每个
+episode 边界（人工复位窗口）增量落盘到 `classifier_data/` 的分片文件，
+Ctrl-C 中断退出时也会补存内存中未落盘的帧；训练脚本按文件名通配符批量
+加载全部分片。采集 env 不启用本地步数截断，episode 长度完全由人工控制。
+
+按键结束 episode 不会关闭 DROID 连接。等待复位确认时，HIL-SERL 持续回复
+零位移、夹爪保持动作，使 DROID 的 HIL 人工控制仍可用于复位；这些复位
+步骤不录入数据。确认后以最新 observation 重设相对位姿原点，同一 DROID
+session 内可以开始下一个 HIL-SERL episode。
+
+A WebSocket connection change or a new `session_id` also ends the HIL-SERL
+episode. The final command of a disconnected session has no
+`next_observation`, so it is deliberately not inserted into replay. A new
+client observation is required before control can resume.
 
 ## End-to-end data and training workflow
 
@@ -333,8 +416,8 @@ action_space=cartesian_velocity
 hil_drive_master=false
 ```
 
-Each physical rollout is one DROID `session_id`. End the DROID session after
-success/failure and start a new rollout to create the next HIL-SERL episode.
+Use Space/Shift to end each HIL-SERL episode, then Space to confirm reset.
+DROID may retain its connection/session across these episodes.
 
 The classifier collection and training scripts use their working directory
 for `classifier_data/` and `classifier_ckpt/`. Run them from `examples/` so
@@ -343,10 +426,10 @@ the checkpoint lands at the location used by the demo configuration:
 ```bash
 cd examples
 
-# 1. Collect outcome-labelled frames. At the end of each DROID session,
-#    answer 1 (success), 0 (failure), or s (skip).
+# 1. Collect frame labels: Space=positive, other frames=negative.
+#    Shift=force failure; after reset, press/release Space to continue.
 PYTHONPATH=.:../serl_launcher python record_success_fail.py \
-  --exp_name=demo --successes_needed=200 --positive_tail_frames=10
+  --exp_name=demo --successes_needed=200
 
 # 2. Train the three-camera reward classifier.
 PYTHONPATH=.:../serl_launcher python train_reward_classifier.py \
@@ -357,7 +440,8 @@ PYTHONPATH=.:../serl_launcher python train_reward_classifier.py \
 PYTHONPATH=.:../serl_launcher python test_reward_classifier.py \
   --exp_name=demo --threshold=0.8
 
-# 4. Record successful HIL demonstrations with the trained classifier.
+# 4. Record HIL demonstrations: classifier OR Space succeeds; Shift discards.
+#    Use --nouse_classifier before a classifier checkpoint is available.
 PYTHONPATH=.:../serl_launcher python record_demos.py \
   --exp_name=demo --successes_needed=20
 ```
@@ -386,8 +470,8 @@ PYTHONPATH=examples:serl_launcher python examples/train_rlpd.py \
 ```
 
 For checkpoint evaluation, start the same policy server with
-`--eval_checkpoint_step` and then start one DROID rollout per requested
-evaluation episode:
+`--eval_checkpoint_step`. Use the same success/failure keys and Space reset
+confirmation for each evaluation episode:
 
 ```bash
 PYTHONPATH=examples:serl_launcher python examples/train_rlpd.py \

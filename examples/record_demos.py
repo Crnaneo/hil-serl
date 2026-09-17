@@ -5,7 +5,6 @@ import copy
 import pickle as pkl
 import datetime
 from absl import app, flags
-import time
 
 from experiments.mappings import CONFIG_MAPPING
 
@@ -17,7 +16,13 @@ flags.DEFINE_integer("successes_needed", 20, "Number of successful demos to coll
 flags.DEFINE_boolean(
     "use_classifier",
     True,
-    "启用视觉奖励分类器判定成功；关闭时在每个 DROID session 后人工标注。",
+    "启用视觉奖励分类器判定成功（与空格成功信号为或关系）；Shift 强制失败。",
+)
+flags.DEFINE_boolean(
+    "load_cache",
+    False,
+    "启动时从本地缓存恢复已采集的演示数据继续采集（用于崩溃/中断后恢复）；"
+    "默认不加载。整批演示正式保存到 demo_data 后缓存自动清空。",
 )
 
 def _assert_images_valid(obs, label):
@@ -25,6 +30,56 @@ def _assert_images_valid(obs, label):
         if isinstance(value, np.ndarray) and value.ndim == 3:
             if value.size == 0 or int(value.max()) == 0:
                 raise RuntimeError(f"{label}.{key} is an all-black image; aborting demo recording")
+
+
+def _cache_path():
+    # 扩展名不用 .pkl：train_bc.py 会 glob demo_data/*.pkl 直接当训练数据加载
+    return f"./demo_data/{FLAGS.exp_name}_resume_cache.cache"
+
+
+def _save_cache(transitions, success_count):
+    """把已正式入库的累计演示数据写入缓存（原子替换，防写一半损坏）。"""
+    path = _cache_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = dict(
+        exp_name=FLAGS.exp_name,
+        success_count=success_count,
+        transitions=transitions,
+        updated_at=datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
+    )
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        pkl.dump(payload, f)
+    os.replace(tmp_path, path)
+
+
+def _load_cache():
+    path = _cache_path()
+    if not os.path.exists(path):
+        print(f"[缓存] 未找到 {path}，从零开始采集。")
+        return [], 0
+    with open(path, "rb") as f:
+        payload = pkl.load(f)
+    if payload.get("exp_name") != FLAGS.exp_name:
+        print(f"[缓存] 实验名不匹配（缓存为 {payload.get('exp_name')}），忽略缓存。")
+        return [], 0
+    print(
+        f"[缓存] 从 {path} 恢复：{payload['success_count']} 条成功轨迹、"
+        f"{len(payload['transitions'])} 条 transitions"
+        f"（更新于 {payload.get('updated_at')}）。"
+    )
+    return payload["transitions"], int(payload["success_count"])
+
+
+def _clear_cache():
+    path = _cache_path()
+    removed = False
+    for p in (path, path + ".tmp"):
+        if os.path.exists(p):
+            os.remove(p)
+            removed = True
+    if removed:
+        print("[缓存] 整批演示已正式保存，缓存已清空。")
 
 def main(_):
     assert FLAGS.exp_name in CONFIG_MAPPING, 'Experiment folder not found.'
@@ -40,8 +95,10 @@ def main(_):
     print("Reset done")
     transitions = []
     success_count = 0
+    if FLAGS.load_cache:
+        transitions, success_count = _load_cache()
     success_needed = FLAGS.successes_needed
-    pbar = tqdm(total=success_needed)
+    pbar = tqdm(total=success_needed, initial=success_count)
     trajectory = []
     returns = 0
     
@@ -79,44 +136,29 @@ def main(_):
         pbar.set_description(f"Return: {returns}")
 
         obs = next_obs
-        if done:
+        if done or truncated:
             succeeded = bool(info.get("succeed", False))
-            if not FLAGS.use_classifier:
-                while True:
-                    label = input(
-                        "DROID demonstration outcome? [1=success, 0=discard]: "
-                    ).strip()
-                    if label in {"0", "1"}:
-                        break
-                succeeded = label == "1"
 
             if succeeded:
                 for transition in trajectory:
                     transitions.append(copy.deepcopy(transition))
                 success_count += 1
                 pbar.update(1)
-                source = "classifier" if FLAGS.use_classifier else "operator"
+                source = "space key" if info.get("reward", 0) == 1 else "classifier"
                 print(
                     f"DROID session SUCCESS (by {source}), "
                     f"saved {len(trajectory)} transitions."
                 )
+                # 每轮成功轨迹正式入库后刷新缓存，写入耗时由复位窗口吸收
+                _save_cache(transitions, success_count)
             else:
                 print("DROID session ended without success; trajectory discarded.")
             trajectory = []
             returns = 0
 
-            if hasattr(env.unwrapped, "_read_state"):
-                # Legacy robot bridge lifecycle.
-                while env.unwrapped._read_state().get("mark", 0) != 0:
-                    time.sleep(0.1)
-                print("Move robot to start position, then press button to begin next episode.")
-                while env.unwrapped._read_state().get("mark", 0) != 1:
-                    time.sleep(0.1)
-                while env.unwrapped._read_state().get("mark", 0) != 0:
-                    time.sleep(0.1)
-            else:
-                print("[DROID] Waiting for the first observation of the next session...")
-            obs, info = env.reset()
+            if success_count < success_needed:
+                # KeyboardSignalWrapper waits for a fresh Space press/release.
+                obs, info = env.reset()
             
     if not os.path.exists("./demo_data"):
         os.makedirs("./demo_data")
@@ -124,7 +166,10 @@ def main(_):
     file_name = f"./demo_data/{FLAGS.exp_name}_{success_needed}_demos_{uuid}.pkl"
     with open(file_name, "wb") as f:
         pkl.dump(transitions, f)
-        print(f"saved {success_needed} demos to {file_name}")
+        print(f"saved {success_count} demos to {file_name}")
+    pbar.close()
+    _clear_cache()
+    env.close()
 
 if __name__ == "__main__":
     app.run(main)

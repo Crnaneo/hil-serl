@@ -9,9 +9,11 @@ from serl_launcher.networks.reward_classifier import load_classifier_func
 from experiments.config import DefaultTrainingConfig
 from experiments.demo.droid_env import (
     DroidGripperPenaltyWrapper,
+    DroidLocalHorizonWrapper,
     DroidPolicyServerEnv,
     DroidRewardClassifierWrapper,
 )
+from experiments.demo.keyboard_signals import KeyboardSignalWrapper
 
 
 class EnvConfig:
@@ -34,11 +36,15 @@ class EnvConfig:
     }
 
     # DROID owns the strict send-observation / wait-action / execute / sleep
-    # cadence. A connection or session boundary terminates an episode.
+    # cadence. A connection or session boundary terminates an episode, and the
+    # local horizon below is the timeout backstop for episodes that never
+    # trigger the classifier, Space, or Shift.
     # HIL-SERL paper-compatible policy/control target. DROID must be launched
     # with the same control_hz; the robot-side client owns the actual clock.
     CONTROL_HZ = 10.0
-    MAX_EPISODE_LENGTH = 0
+    # 达到该步数后 episode 以 failure 终止（等价旧 Franka 设置下的超时终止；
+    # 150 步 + 起始帧即旧视频里的 151f）。由 DroidLocalHorizonWrapper 强制执行。
+    MAX_EPISODE_LENGTH = 200
 
     # HIL-SERL's normalized EEF-frame action scale. These conservative values
     # match the original RAM-insertion setup and stay below DROID saturation.
@@ -97,6 +103,19 @@ class TrainConfig(DefaultTrainingConfig):
             save_video=save_video,
             config=EnvConfig(),
         )
+        if not fake_env:
+            env = KeyboardSignalWrapper(env)
+        # 本地步数上限必须包在 KeyboardSignalWrapper 之上：终止信号只能从本层
+        # 发出，KeyboardSignalWrapper._boundary 才保持 False，复位泵会继续给
+        # 挂起的 DROID 请求回零动作；包在其下会让复位泵死等一个 DROID 发不出
+        # 的请求（见 DroidLocalHorizonWrapper 类注释）。
+        # 采集场景（record_success_fail/record_demos，data_collection=True）
+        # episode 由人工 Shift/空格或 DROID 会话边界结束，不启用本地截断：
+        # 连续长失败段不会被 15s 强制打断，也免去多余的复位确认轮次。
+        if not data_collection:
+            env = DroidLocalHorizonWrapper(
+                env, max_episode_length=EnvConfig.MAX_EPISODE_LENGTH
+            )
 
         # 观测重组: state dict → flat vector, images提升到顶层
         env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)

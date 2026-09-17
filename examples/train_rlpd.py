@@ -45,6 +45,7 @@ from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualAr
 from serl_launcher.utils.timer_utils import Timer
 from serl_launcher.utils.train_utils import concat_batches
 from serl_launcher.utils.gripper_utils import discretize_gripper_command
+from serl_launcher.utils.policy_diagnostics import ActionDiagnostics, sample_policy_actions
 
 from agentlace.trainer import TrainerServer, TrainerClient
 from agentlace.data.data_store import QueuedDataStore
@@ -73,6 +74,8 @@ flags.DEFINE_string("checkpoint_path", None, "Path to save checkpoints.")
 flags.DEFINE_integer("eval_checkpoint_step", 0, "Step to evaluate the checkpoint.")
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate.")
 flags.DEFINE_boolean("save_video", False, "Save video.")
+flags.DEFINE_boolean("action_diagnostics", True, "Record per-step action/distribution diagnostics.")
+flags.DEFINE_string("action_diagnostics_dir", "timing_logs", "Action JSONL output directory.")
 
 # ─── 每轮轨迹视频（actor 专用）───
 flags.DEFINE_boolean(
@@ -366,9 +369,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     learned_single_gripper = config.setup_mode == "single-arm-learned-gripper"
     gripper_deadband = getattr(config, "gripper_action_deadband", 0.5)
 
+    action_log = ActionDiagnostics(FLAGS.action_diagnostics_dir) if FLAGS.action_diagnostics else None
+    if action_log is not None and action_log.file is not None:
+        print_yellow(f"[ACTOR] 动作诊断写入 {action_log.path}")
+
     if FLAGS.eval_checkpoint_step:#评估模式
         success_counter = 0
         time_list = []
+        action_log_step = 0
 
         ckpt = checkpoints.restore_checkpoint(
             os.path.abspath(FLAGS.checkpoint_path),
@@ -383,18 +391,30 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             start_time = time.time()
             while not done:
                 sampling_rng, key = jax.random.split(sampling_rng)
-                actions = agent.sample_actions(
-                    observations=jax.device_put(obs),
-                    argmax=False,#选择随机采样动作（评估时是否要使用？）
-                    seed=key
+                actions, distribution = sample_policy_actions(
+                    agent, obs, seed=key, deterministic=False,
+                    diagnostics=action_log is not None,
                 )
-                actions = np.asarray(jax.device_get(actions))
+                sampled_action = actions.copy()
                 if learned_single_gripper:
                     actions = _discretize_single_gripper_action(
                         actions, deadband=gripper_deadband
                     )
 
+                submitted_action = actions.copy()
                 next_obs, reward, done, truncated, info = env.step(actions)
+                done = bool(done or truncated)
+                if action_log is not None:
+                    action_log.write(
+                        step=action_log_step, policy_version={"checkpoint": FLAGS.eval_checkpoint_step},
+                        distribution=distribution, sampled_action=sampled_action,
+                        submitted_action=submitted_action,
+                        executed_action=info.get("intervene_action", info.get("executed_policy_action", actions)),
+                        wire_action=info.get("policy_wire_action"),
+                        intervened="intervene_action" in info,
+                        valid=bool(info.get("transition_valid", True)), done=done, source="eval",
+                    )
+                action_log_step += 1
                 obs = next_obs
 
                 if done:
@@ -410,6 +430,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
         print(f"success rate: {success_counter / FLAGS.eval_n_trajs}")
         print(f"average time: {np.mean(time_list)}")
+        if action_log is not None:
+            action_log.close()
         return  # after done eval, return and exit
     
     # ---- 可选：从检查点恢复起始步（断点续训）----
@@ -434,10 +456,22 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         else:
             print_yellow("checkpoint_path 下无 buffer/*.pkl，actor 从 step 0 开始")
     else:
-        print_red(
-            "[actor] 未传 --checkpoint_path，transition 不会落盘！"
-            "若需保留采集数据请重启并指定新的 --checkpoint_path"
-        )
+        if FLAGS.checkpoint_path:
+            # 传了参数但目录不存在：相对路径按进程 CWD 解析，与脚本位置无关。
+            # 此时不会加载历史 checkpoint/buffer，但后续 transition 仍会落到该
+            # 路径下新建的目录（落盘条件只查 is not None），并非完全不落盘。
+            print_red(
+                f"[actor] --checkpoint_path={FLAGS.checkpoint_path!r} 在当前工作"
+                f"目录 {os.getcwd()} 下不存在：不会加载历史 checkpoint/buffer，"
+                f"actor 从 step 0 开始；首个 buffer_period 到点时会自动新建该目录"
+                f"并正常落盘 transition（首次启动属正常行为，可忽略）。"
+                f"若本意是续用已有数据，请重启并改为绝对路径或从正确目录启动"
+            )
+        else:
+            print_red(
+                "[actor] 未传 --checkpoint_path，transition 不会落盘！"
+                "若需保留采集数据请重启并指定新的 --checkpoint_path"
+            )
 
     # 将在线缓冲区和干预缓冲区注册到 TrainerClient
     datastore_dict = {
@@ -457,10 +491,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
     # 学习器将新策略参数推送到 Actor 时的回调
     _recv_count = [0]
+    # Publish the immutable agent and its local receive ID atomically so an
+    # asynchronous callback cannot mislabel the model used by an inference.
+    _policy_snapshot = [(agent, 0)]
     def update_params(params):
         nonlocal agent
         agent = agent.replace(state=agent.state.replace(params=params))
         _recv_count[0] += 1
+        _policy_snapshot[0] = (agent, _recv_count[0])
         # 诊断：确认 actor 在初始网络之后是否持续收到 learner 的策略更新
         if _recv_count[0] == 1 or _recv_count[0] % 10 == 0:
             print_yellow(f"[actor recv] 已收到第 {_recv_count[0]} 次策略更新")
@@ -595,6 +633,9 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     for step in pbar:
         timer.tick("total")
         _t0 = time.time()
+        inference_agent, policy_version = _policy_snapshot[0]
+        distribution = None
+        action_source = "random" if step < config.random_steps else "policy"
 
         with timer.context("sample_actions"):
             if step < config.random_steps:
@@ -603,12 +644,11 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             else:
                 sampling_rng, key = jax.random.split(sampling_rng)
                 # 策略网络采样动作
-                actions = agent.sample_actions(
-                    observations=jax.device_put(obs),
-                    seed=key,
-                    argmax=False,
+                actions, distribution = sample_policy_actions(
+                    inference_agent, obs, seed=key, deterministic=False,
+                    diagnostics=action_log is not None,
                 )
-                actions = np.asarray(jax.device_get(actions))
+            sampled_action = np.asarray(actions).copy()
             if learned_single_gripper:
                 # Hybrid policy already returns {-1,0,1}; doing this explicitly also
                 # makes random exploration and future callers obey the DQN action set.
@@ -616,6 +656,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     actions, deadband=gripper_deadband
                 )
         _t_infer = time.time()
+        submitted_action = np.asarray(actions).copy()
 
         # Step environment
         with timer.context("step_env"):
@@ -689,6 +730,16 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                         to_intvn=already_intervened,
                     )
 
+            action_stats = {}
+            if action_log is not None:
+                action_stats = action_log.write(
+                    step=step, policy_version={"receive_id": policy_version},
+                    distribution=distribution, sampled_action=sampled_action,
+                    submitted_action=submitted_action, executed_action=actions,
+                    wire_action=info.get("policy_wire_action"),
+                    intervened=already_intervened, valid=transition_valid,
+                    done=bool(done or truncated), source=action_source,
+                )
             _t_buf = time.time()
             obs = next_obs
             # 本步视频帧：数据全部取自已在内存的量，不额外读机器人。
@@ -735,45 +786,18 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 intervention_steps = 0
                 already_intervened = False
                 client.update()
-                # ─── 自研设备：episode 结束后等待人工复位（mark 按钮 1→0 确认）───
-                # 与 record_demos.py 的交互一致；不支持 mark 的环境（如 Franka）无
-                # _read_state 方法，自动跳过，保持原有立即 reset 逻辑。
-                _mark_forced = bool(info.get("mark", 0) == 1)
-                if hasattr(env.unwrapped, "_read_state"):
-                    # 通知 learner：进入人工复位，训练早期应暂停训练
-                    client.request("send-stats", {"control": {"actor_resetting": True}})
-                    if _ep_success:
-                        print_green("[任务成功] 请将机械臂/物体复位到起始位置。")
-                    elif _mark_forced:
-                        print_red("[强制失败 (mark)] 请将机械臂/物体复位到起始位置。")
-                    else:
-                        print_red("[Episode 结束/超时] 请将机械臂/物体复位到起始位置。")
-                    # mark==1 触发强制失败时按钮仍按下，先等释放；
-                    # 其他情况 mark 通常为 0，等待立即通过。
-                    while env.unwrapped._read_state().get("mark", 0) != 0:
-                        time.sleep(0.1)
-                    print_yellow("复位完成后按一次按钮 (mark 1→0) 开始下一轮...")
-                    # 等待按下 (mark→1)
-                    while env.unwrapped._read_state().get("mark", 0) != 1:
-                        time.sleep(0.1)
-                    # 等待释放 (mark→0)
-                    while env.unwrapped._read_state().get("mark", 0) != 0:
-                        time.sleep(0.1)
-                    # 通知 learner：复位完成，可恢复训练
-                    client.request("send-stats", {"control": {"actor_resetting": False}})
-                    print_yellow("开始下一 episode。")
-                    obs, _ = env.reset()
-                elif info.get("termination_reason") == "droid_session_ended":
-                    # DROID owns physical reset and session lifecycle. Pause the
-                    # learner while reset() waits for the next client/session.
-                    client.request("send-stats", {"control": {"actor_resetting": True}})
-                    print_yellow("[DROID] 当前 session 已结束，等待下一轮首帧 observation...")
-                    obs, _ = env.reset()
-                    client.request("send-stats", {"control": {"actor_resetting": False}})
-                    print_yellow("[DROID] 新 session 已开始。")
+                # KeyboardSignalWrapper handles Space reset confirmation and
+                # keeps DROID HIL responsive while the learner is paused.
+                client.request("send-stats", {"control": {"actor_resetting": True}})
+                if _ep_success:
+                    print_green("[任务成功] 请复位后重新按下并释放空格。")
+                elif info.get("mark", 0) == 1:
+                    print_red("[强制失败 (Shift)] 请复位后重新按下并释放空格。")
                 else:
-                    obs, _ = env.reset()
+                    print_red("[Episode 结束] 请复位后重新按下并释放空格。")
+                obs, _ = env.reset()
                 _pending_auto = None  # 新 episode，丢弃跨界的在途自主命令
+                client.request("send-stats", {"control": {"actor_resetting": False}})
                 ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
                 _t_reset = time.time()
 
@@ -847,7 +871,12 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
         if step % config.log_period == 0:
             stats = {"timer": timer.get_average_times()}
+            if action_stats:
+                stats["action_diagnostics"] = action_stats
             client.request("send-stats", stats)
+
+    if action_log is not None:
+        action_log.close()
 
 
 ##############################################################################
@@ -1344,6 +1373,8 @@ def main(_):
                 f"Loaded previous buffer data. Replay buffer size: {len(replay_buffer)}"
             )
 
+        # 这里加载的是 actor 已按 replay schema 规范化后保存的数据。即使文件位于
+        # demo_buffer/，也不等同于 --demo_path 的原始示范，故保持 gain=1 避免二次缩放。
         if FLAGS.checkpoint_path is not None and os.path.exists(
             os.path.join(FLAGS.checkpoint_path, "demo_buffer")
         ):

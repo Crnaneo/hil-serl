@@ -13,7 +13,10 @@ import copy
 import glob
 import pickle as pkl
 from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
-from pynput import keyboard
+
+from experiments.demo.stdin_keyboard import select_keyboard_module
+
+keyboard = select_keyboard_module()
 
 from serl_launcher.agents.continuous.bc import BCAgent
 from serl_launcher.utils.timer_utils import Timer
