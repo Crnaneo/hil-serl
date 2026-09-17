@@ -50,9 +50,16 @@ def main(_):
         next_obs, rew, done, truncated, info = env.step(actions)
         returns += rew
         transition_valid = bool(info.get("transition_valid", True))
-        if transition_valid and "intervene_action" in info:
-            actions = info["intervene_action"]
         if transition_valid:
+            # DROID obs_t.hil_action is a 6-D unscaled base-frame label.
+            # The environment converts it once to the 7-D EEF replay action
+            # (including gripper) in intervene_action. Save that command as-is.
+            if info.get("hil_action_valid", False):
+                actions = info["intervene_action"]
+            else:
+                actions = info.get(
+                    "intervene_action", info.get("executed_policy_action", actions)
+                )
             _assert_images_valid(obs, "observations")
             _assert_images_valid(next_obs, "next_observations")
 

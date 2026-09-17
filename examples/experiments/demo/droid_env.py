@@ -420,14 +420,42 @@ class DroidPolicyServerEnv(gym.Env):
             )
         return int(value[0] >= 0.5)
 
-    def _intervention_action(self, previous_protocol_obs, next_protocol_obs):
+    @staticmethod
+    def _optional_vector(observation, keys, size):
+        """Read an optional numeric vector; return None when no alias exists.
+
+        Present-but-invalid values (wrong shape, non-finite) still raise so a
+        partially upgraded backend cannot silently degrade the observation.
+        """
+        for key in keys:
+            if key in observation:
+                value = np.asarray(observation[key], dtype=np.float32).reshape(-1)
+                if value.shape != (size,):
+                    raise ValueError(f"{key} must have shape ({size},), got {value.shape}")
+                if not np.all(np.isfinite(value)):
+                    raise ValueError(f"{key} contains non-finite values")
+                return value
+        return None
+
+    def _hil_action_label(self, protocol_obs):
+        """Read the same-step label; (None, None) means a legacy client."""
+        delta = self._optional_vector(
+            protocol_obs, ("observation/hil_action", "hil_action"), 6
+        )
+        valid = self._optional_vector(
+            protocol_obs, ("observation/hil_action_valid", "hil_action_valid"), 1
+        )
+        if delta is None and valid is None:
+            return None, None
+        if delta is None or valid is None:
+            raise ValueError("DROID hil_action and hil_action_valid must be provided together")
+        if valid[0] not in (0, 1):
+            raise ValueError("DROID hil_action_valid must be boolean or 0/1")
+        return delta.copy(), bool(valid[0])
+
+    def _intervention_action(self, previous_protocol_obs, next_protocol_obs, hil_action):
         previous_pose = self._require_vector(
             previous_protocol_obs,
-            ("observation/cartesian_position", "state.cartesian_position"),
-            6,
-        )
-        next_pose = self._require_vector(
-            next_protocol_obs,
             ("observation/cartesian_position", "state.cartesian_position"),
             6,
         )
@@ -442,25 +470,33 @@ class DroidPolicyServerEnv(gym.Env):
             1,
         )[0]
 
-        delta = np.empty(6, dtype=np.float64)
-        delta[:3] = next_pose[:3] - previous_pose[:3]
-        # Match droid.misc.transformations.pose_diff: target rotation is
-        # composed with the inverse of the source rotation.
+        # The label is an unscaled base-frame target error, not measured
+        # motion. Match DROID _prepare_action's component clip, then the IK
+        # solver's separate translation/rotation norm limits before changing
+        # frames. The angular label is already a rotation vector.
+        normalized_base = np.clip(
+            np.asarray(hil_action, dtype=np.float64) / self.droid_action_scale,
+            -1.0,
+            1.0,
+        )
+        normalized_base[:3] = self._limit_unit_norm(normalized_base[:3])
+        normalized_base[3:] = self._limit_unit_norm(normalized_base[3:])
+        delta = normalized_base * self.droid_action_scale
         previous_rotation = Rotation.from_euler("xyz", previous_pose[3:])
-        next_rotation = Rotation.from_euler("xyz", next_pose[3:])
-        delta[3:] = (next_rotation * previous_rotation.inv()).as_euler("xyz")
         action = np.empty(7, dtype=np.float32)
         # DROID reports pose in the base frame, while HIL-SERL stores body/EEF
         # actions. Use the orientation at s_t for the inverse frame transform.
         base_to_eef = previous_rotation.inv()
         eef_delta = np.empty(6, dtype=np.float64)
         eef_delta[:3] = base_to_eef.apply(delta[:3])
-        # DROID's Euler delta is treated as a small-angle vector here. This is
-        # accurate to first order under its 0.15 rad rotational limit.
         eef_delta[3:] = base_to_eef.apply(delta[3:])
+        # Human targets may exceed the smaller learned action range. Preserve
+        # the existing bounded replay contract; the raw label remains in info.
         action[:6] = np.clip(eef_delta / self.action_scale, -1.0, 1.0).astype(
             np.float32
         )
+        # hil_action has no gripper target. Only this component still uses
+        # measured motion, with the original open/hold/close deadband.
         gripper_delta = float(next_gripper - previous_gripper)
         if gripper_delta > self.gripper_motion_deadband:
             action[6] = -1.0  # DROID position increased: close.
@@ -589,6 +625,9 @@ class DroidPolicyServerEnv(gym.Env):
             raise RuntimeError("reset() must receive a DROID observation before step()")
         current_request = self._current_request
         current_protocol_obs = self._current_protocol_obs
+        # obs_t labels action_t, whereas hil_mode_code in obs_t labels t-1.
+        # Capture/validate before replying and keep this label across the wait.
+        hil_action, hil_action_valid = self._hil_action_label(current_protocol_obs)
         wire_action, executed_policy_action = self._respond(current_request, action)
         next_request, boundary = self._next_request(current=current_request)
         self.curr_path_length += 1
@@ -613,13 +652,21 @@ class DroidPolicyServerEnv(gym.Env):
             "session_id": next_request.session_id,
             "transition_valid": True,
             "hil_mode_code": hil_mode_code,
+            "hil_action_valid": hil_action_valid,
             "policy_wire_action": wire_action,
             "executed_policy_action": executed_policy_action,
         }
-        if hil_mode_code:
+        if hil_action is not None:
+            info["hil_action"] = hil_action
+        if hil_action_valid:
             info["intervene_action"] = self._intervention_action(
-                current_protocol_obs, next_protocol_obs
+                current_protocol_obs, next_protocol_obs, hil_action
             )
+        elif hil_action_valid is None and hil_mode_code:
+            # A legacy HIL step has no command label. Do not substitute pose
+            # differences or store the policy action that DROID overrode.
+            info["transition_valid"] = False
+            info["transition_invalid_reason"] = "missing_hil_action"
 
         self._current_request = next_request
         self._current_protocol_obs = next_protocol_obs

@@ -132,11 +132,10 @@ def _prepare_transition_for_replay(
     joint_pose_slice=None,
     action_scale=None,
 ):
-    """Normalize learned-gripper transitions to the Hybrid SAC replay schema.
+    """Normalize a transition to the replay action semantics.
 
-    Older demonstrations used a continuous seventh component and did not contain
-    grasp_penalty.  Hybrid SAC's grasp critic instead indexes three DQN outputs,
-    so every stored gripper action must be an exact {-1, 0, 1} label.
+    DROID ``hil_action`` labels are already normalized command labels and
+    must retain their Cartesian magnitude in both online and demo replay.
     """
     transition = transition.copy()
     if align_intervention_action:
@@ -501,6 +500,61 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     intervention_count = 0      # episode 内干预次数
     intervention_steps = 0      # episode 内干预步数
 
+    # 新 DROID hil_action 和策略动作均为 obs_t 对应的命令标签，默认直接
+    # 保存 (obs_t, action_t, obs_t+1)。机器人运动未在一拍内完成不改变标签时序。
+    # 旧版仅平移自主动作的实验仍可通过 HIL_ALIGN_ACTION_DELAY=1 显式启用，
+    # 但它不对人工命令作相同平移，不适合作为新 HIL 协议的默认设置。
+    _align_delay = os.environ.get("HIL_ALIGN_ACTION_DELAY", "0") == "1"
+    # 在途的上一条自主命令，等待与它真正造成的下一条转移配对；
+    # 字段：action(EEF 执行动作) / grasp_penalty(该命令对应的夹爪惩罚)
+    _pending_auto = None
+    print_yellow(
+        f"[ACTOR] 观测/动作时序对齐(HIL_ALIGN_ACTION_DELAY)={'开启' if _align_delay else '关闭'}"
+    )
+
+    def _commit_transition(
+        obs_in, action_in, next_obs_in, reward_in, done_in, info_in,
+        to_intvn, grasp_penalty_override=None,
+    ):
+        """按 replay schema 组装 transition 并写入缓冲区。
+
+        obs_in/action_in/next_obs_in 全部显式传入，以支持时序对齐后的重配对：
+        自主步会用上一条在途命令的 action 与当前 (obs, next_obs) 配对入库。
+        to_intvn=True 时额外写入干预/demo 缓冲区。grasp_penalty_override 用于
+        携带在途自主命令自身的夹爪惩罚（而非当前步的）。
+        """
+        tr = dict(
+            observations=obs_in,
+            actions=action_in,
+            next_observations=next_obs_in,
+            rewards=reward_in,
+            masks=float(info_in.get("bootstrap_mask", 1.0 - done_in)),
+            dones=bool(done_in or info_in.get("bootstrap_mask") == 0.0),
+        )
+        tr = _prepare_transition_for_replay(
+            tr,
+            setup_mode=config.setup_mode,
+            gripper_deadband=gripper_deadband,
+        )
+        gp = grasp_penalty_override
+        if gp is None:
+            gp = info_in.get("grasp_penalty")
+        if learned_single_gripper:
+            if gp is None:
+                raise RuntimeError(
+                    "single-arm learned-gripper transition is missing "
+                    "info['grasp_penalty']; check DroidGripperPenaltyWrapper"
+                )
+            tr["grasp_penalty"] = float(gp)
+        elif gp is not None:
+            tr["grasp_penalty"] = float(gp)
+        # 所有有效 transition 进 online 缓冲；干预步额外拷贝到 干预/demo 缓冲。
+        data_store.insert(tr)
+        transitions.append(copy.deepcopy(tr))
+        if to_intvn:
+            intvn_data_store.insert(tr)
+            demo_transitions.append(copy.deepcopy(tr))
+
     # ─── 每步分段耗时统计（诊断一轮 200ms 到底花在哪里）───
     # 与 wrapper.py 的 [RATE] 日志互补：
     #   [ACTOR] 统计 actor 循环的四大块（推理 / env.step / buffer 写入 / 复位等待）
@@ -576,8 +630,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
             transition_valid = bool(info.get("transition_valid", True))
 
-            # DROID 在下一帧 observation 中报告上一控制步的 HIL 状态。
-            # 环境据相邻末端位姿重建人工执行的归一化 Cartesian action。
+            # DROID 环境用 obs_t.hil_action_valid 判断本步接管，并将
+            # obs_t.hil_action 转成 EEF 系归一化动作；此处直接用于 replay。
             if transition_valid and "intervene_action" in info:
                 actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
                 if learned_single_gripper:
@@ -599,35 +653,41 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
             running_return += reward
             if transition_valid:
-                transition = dict(
-                    observations=obs,
-                    actions=actions,
-                    next_observations=next_obs,
-                    rewards=reward,
-                    masks=float(info.get("bootstrap_mask", 1.0 - done)),
-                    dones=bool(done or info.get("bootstrap_mask") == 0.0),
-                )
-                transition = _prepare_transition_for_replay(
-                    transition,
-                    setup_mode=config.setup_mode,
-                    gripper_deadband=gripper_deadband,
-                )
-                if learned_single_gripper:
-                    if "grasp_penalty" not in info:
-                        raise RuntimeError(
-                            "single-arm learned-gripper transition is missing "
-                            "info['grasp_penalty']; check DroidGripperPenaltyWrapper"
+                if _align_delay:
+                    # 语义感知的一拍动作平移：把观测到的一拍转移归因于造成它的
+                    # 命令，使自主命令 a_t 的响应落在 o_{t+2}，即入库
+                    # (o_{t+1}, a_t, o_{t+2})。
+                    if already_intervened:
+                        # 人工动作使用本步 hil_action，立即入库（online+干预
+                        # 双写）。此显式启用的旧实验只平移自主动作，同时丢弃
+                        # 在途自主命令——它的落地拍已被人工接管覆盖，成因不纯。
+                        _commit_transition(
+                            obs, actions, next_obs, reward, done, info,
+                            to_intvn=True,
                         )
-                    transition["grasp_penalty"] = float(info["grasp_penalty"])
-                elif "grasp_penalty" in info:
-                    transition["grasp_penalty"] = float(info["grasp_penalty"])
-                # All valid transitions go to the online buffer; HIL steps are
-                # additionally copied to the intervention/demo buffer.
-                data_store.insert(transition)
-                transitions.append(copy.deepcopy(transition))
-                if already_intervened:
-                    intvn_data_store.insert(transition)
-                    demo_transitions.append(copy.deepcopy(transition))
+                        _pending_auto = None
+                    else:
+                        # 先结算上一条在途自主命令：它由 o_{t-1} 下发，真正体现在
+                        # 本拍 o_t→o_{t+1} 上，故用它的 action 与当前 (obs, next_obs)
+                        # 配对入库（仅 online）。首步或紧邻干预之后 _pending_auto
+                        # 为空则跳过（边界步丢弃）。
+                        if _pending_auto is not None:
+                            _commit_transition(
+                                obs, _pending_auto["action"], next_obs,
+                                reward, done, info, to_intvn=False,
+                                grasp_penalty_override=_pending_auto["grasp_penalty"],
+                            )
+                        # 再把当前自主命令挂起，等待它真正造成的下一拍转移。
+                        _pending_auto = {
+                            "action": np.asarray(actions).copy(),
+                            "grasp_penalty": info.get("grasp_penalty"),
+                        }
+                else:
+                    # 默认同帧命令标签路径。
+                    _commit_transition(
+                        obs, actions, next_obs, reward, done, info,
+                        to_intvn=already_intervened,
+                    )
 
             _t_buf = time.time()
             obs = next_obs
@@ -713,6 +773,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     print_yellow("[DROID] 新 session 已开始。")
                 else:
                     obs, _ = env.reset()
+                _pending_auto = None  # 新 episode，丢弃跨界的在途自主命令
                 ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
                 _t_reset = time.time()
 
@@ -1246,6 +1307,7 @@ def main(_):
         align_intervention_action = (
             joint_pose_slice is not None and intervention_action_scale is not None
         )
+        # record_demos 保存 hil_action 转换后的命令标签，直接加载，不施加幅度增益。
         # 预载人类示范数据到 demo_buffer（最开始的预存储）
         for path in FLAGS.demo_path:
             with open(path, "rb") as f:

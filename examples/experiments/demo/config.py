@@ -78,8 +78,8 @@ class TrainConfig(DefaultTrainingConfig):
     gripper_action_deadband = EnvConfig.GRIPPER_ACTION_DEADBAND
     gripper_open_threshold = EnvConfig.GRIPPER_OPEN_THRESHOLD
     gripper_penalty = EnvConfig.GRIPPER_PENALTY
-    # DROID's previous-step HIL label lets DroidPolicyServerEnv reconstruct the
-    # executed Cartesian intervention from consecutive end-effector poses.
+    # DroidPolicyServerEnv converts same-step hil_action into EEF command labels;
+    # demo loading must not replace these labels with observed pose differences.
     intervention_joint_pose_slice = None
     intervention_action_scale = None
 
