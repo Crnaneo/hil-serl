@@ -14,6 +14,7 @@ and then waits for the next observation.
 from __future__ import annotations
 
 import copy
+import os
 import queue
 import threading
 import time
@@ -29,6 +30,9 @@ import websockets.sync.server
 from scipy.spatial.transform import Rotation
 
 from serl_launcher.utils.gripper_utils import discretize_gripper_command
+
+
+EEF_CONTROL_PROTOCOL = "absolute_target_obs_delta_v2"
 
 
 def _pack_array(value):
@@ -199,6 +203,7 @@ class DroidPolicyServerEnv(gym.Env):
         self._prefetched_request = None
         self._current_obs = None
         self._current_protocol_obs = None
+        self.eef_control_protocol = None
 
         self._events = queue.Queue()
         self._stop = threading.Event()
@@ -247,6 +252,10 @@ class DroidPolicyServerEnv(gym.Env):
             "action_space": "cartesian_velocity",
             "policy_action_frame": "eef",
             "wire_action_frame": "base",
+            "eef_control_protocol": EEF_CONTROL_PROTOCOL,
+            "policy_eef_delta_scale": self.action_scale.tolist(),
+            "hil_gripper_action_space": "discrete_open_close_hold",
+            "hil_gripper_deadband": self.gripper_motion_deadband,
             "action_layout": ["dx", "dy", "dz", "drx", "dry", "drz", "gripper_position"],
             "policy_translation_delta_scale_m": self.policy_translation_delta_scale,
             "policy_rotation_delta_scale_rad": self.policy_rotation_delta_scale,
@@ -323,10 +332,10 @@ class DroidPolicyServerEnv(gym.Env):
             print("[DROID] Client disconnected")
 
     @staticmethod
-    def _require_vector(observation, keys, size):
+    def _require_vector(observation, keys, size, dtype=np.float32):
         for key in keys:
             if key in observation:
-                value = np.asarray(observation[key], dtype=np.float32).reshape(-1)
+                value = np.asarray(observation[key], dtype=dtype).reshape(-1)
                 if value.shape != (size,):
                     raise ValueError(f"{key} must have shape ({size},), got {value.shape}")
                 if not np.all(np.isfinite(value)):
@@ -434,7 +443,7 @@ class DroidPolicyServerEnv(gym.Env):
             name: self._image(protocol_obs, wire_key)
             for name, wire_key in self.camera_mapping.items()
         }
-        self.curr_cartesian_position = pose.astype(np.float64)
+        self.curr_cartesian_position = self._eef_reference_pose(protocol_obs)
         self.curr_gripper_position = float(np.clip(gripper[0], 0.0, 1.0))
         self.last_state = protocol_obs
         return {
@@ -457,6 +466,51 @@ class DroidPolicyServerEnv(gym.Env):
             )
         return int(value[0] >= 0.5)
 
+    @staticmethod
+    def _eef_protocol(protocol_obs):
+        protocol = protocol_obs.get(
+            "observation/eef_control_protocol", protocol_obs.get("eef_control_protocol")
+        )
+        if protocol is not None and protocol != EEF_CONTROL_PROTOCOL:
+            raise ValueError(f"Unsupported DROID EEF control protocol: {protocol!r}")
+        if protocol is not None and os.environ.get("HIL_ALIGN_ACTION_DELAY", "0") == "1":
+            raise ValueError(
+                "HIL_ALIGN_ACTION_DELAY=1 is incompatible with "
+                f"{EEF_CONTROL_PROTOCOL}: actions already belong to obs_t"
+            )
+        return protocol
+
+    @staticmethod
+    def _action_step(protocol_obs):
+        value = protocol_obs.get("observation/action_step", protocol_obs.get("action_step"))
+        if value is None:
+            raise ValueError("DROID absolute EEF protocol requires observation/action_step")
+        value = np.asarray(value)
+        if value.shape != (1,) or value.dtype.kind not in "iu" or int(value[0]) < 0:
+            raise ValueError("DROID action_step must be a nonnegative integer array of shape (1,)")
+        return int(value[0])
+
+    def _eef_reference_pose(self, protocol_obs):
+        visible_pose = self._require_vector(
+            protocol_obs, ("observation/cartesian_position", "state.cartesian_position"), 6
+        )
+        if self._eef_protocol(protocol_obs) is None:
+            return visible_pose.astype(np.float64)
+        reference = self._require_vector(
+            protocol_obs,
+            ("observation/eef_reference_cartesian_position", "eef_reference_cartesian_position"),
+            6, dtype=np.float64,
+        )
+        if not np.allclose(reference, visible_pose, atol=2e-6, rtol=1e-6):
+            raise ValueError("DROID EEF reference pose must be the same sample as obs_t")
+        return reference
+
+    def _command_flag(self, protocol_obs, name):
+        value = self._require_vector(protocol_obs, ("observation/" + name, name), 1)
+        if value[0] not in (0, 1):
+            raise ValueError(f"DROID {name} must be boolean or 0/1")
+        return bool(value[0])
+
     def _hil_action_label(self, protocol_obs):
         """Read the same-step label; (None, None) means a legacy client."""
         delta = self._optional_vector(
@@ -466,6 +520,8 @@ class DroidPolicyServerEnv(gym.Env):
             protocol_obs, ("observation/hil_action_valid", "hil_action_valid"), 1
         )
         if delta is None and valid is None:
+            if self._eef_protocol(protocol_obs) is not None:
+                raise ValueError("DROID absolute EEF protocol requires same-step HIL labels")
             return None, None
         if delta is None or valid is None:
             raise ValueError("DROID hil_action and hil_action_valid must be provided together")
@@ -473,7 +529,63 @@ class DroidPolicyServerEnv(gym.Env):
             raise ValueError("DROID hil_action_valid must be boolean or 0/1")
         return delta.copy(), bool(valid[0])
 
+    def _absolute_intervention_action(self, protocol_obs, hil_action):
+        """Invert the command at obs_t; never substitute NUC error or realized motion."""
+        pose = self._eef_reference_pose(protocol_obs)
+        target = self._require_vector(
+            protocol_obs,
+            ("observation/hil_target_cartesian_position", "hil_target_cartesian_position"),
+            6, dtype=np.float64,
+        )
+        rotation = Rotation.from_euler("xyz", pose[3:])
+        target_rotation = Rotation.from_euler("xyz", target[3:])
+        expected_delta = np.concatenate([
+            target[:3] - pose[:3], (target_rotation * rotation.inv()).as_rotvec(),
+        ])
+        delta = np.asarray(hil_action, dtype=np.float64)
+        # Wire poses/labels are float32. Permit serialization roundoff, not a
+        # change of goal or a second amplitude clip after the robot was commanded.
+        if not np.allclose(delta, expected_delta, atol=2e-6, rtol=1e-5):
+            raise ValueError("DROID hil_action does not match the fixed target relative to obs_t")
+        eef_delta = np.concatenate([
+            rotation.inv().apply(delta[:3]), rotation.inv().apply(delta[3:]),
+        ])
+        normalized = eef_delta / self.action_scale
+        if np.any(np.abs(normalized) > 1.0 + 2e-5):
+            raise ValueError("DROID HIL target exceeds the advertised policy EEF action range")
+        normalized_base = delta / self.droid_action_scale
+        if any(np.linalg.norm(group) > 1.0 + 2e-5 for group in (
+            normalized_base[:3], normalized_base[3:]
+        )):
+            raise ValueError("DROID HIL target exceeds the advertised DROID group-norm range")
+
+        previous_gripper = float(self._require_vector(
+            protocol_obs, ("observation/gripper_position", "state.gripper_position"), 1
+        )[0])
+        gripper_target = float(self._require_vector(
+            protocol_obs, ("observation/hil_gripper_target", "hil_gripper_target"), 1
+        )[0])
+        if not 0.0 <= gripper_target <= 1.0:
+            raise ValueError("DROID hil_gripper_target must be in [0, 1]")
+        # Policy wire mapping can express exactly open, close, or the observed
+        # current position. Client discretization must happen before target freeze.
+        if abs(gripper_target - previous_gripper) <= 1e-6:
+            gripper_command = 0.0
+        elif abs(gripper_target) <= 1e-6:
+            gripper_command = 1.0
+        elif abs(gripper_target - 1.0) <= 1e-6:
+            gripper_command = -1.0
+        else:
+            raise ValueError("DROID HIL gripper target is not representable as open/close/hold")
+        if not self._command_flag(protocol_obs, "gripper_action_enabled") and gripper_command != 0:
+            raise ValueError("DROID disabled gripper must have a hold HIL target")
+        return np.concatenate([
+            np.clip(normalized, -1.0, 1.0), [gripper_command],
+        ]).astype(np.float32)
+
     def _intervention_action(self, previous_protocol_obs, next_protocol_obs, hil_action):
+        if self._eef_protocol(previous_protocol_obs) is not None:
+            return self._absolute_intervention_action(previous_protocol_obs, hil_action)
         previous_pose = self._require_vector(
             previous_protocol_obs,
             ("observation/cartesian_position", "state.cartesian_position"),
@@ -568,6 +680,11 @@ class DroidPolicyServerEnv(gym.Env):
             wire_action[6] = 0.0  # open target
         else:
             wire_action[6] = np.float32(self.curr_gripper_position)
+        if self.eef_control_protocol is not None and not self._command_flag(
+            self._current_protocol_obs, "gripper_action_enabled"
+        ):
+            wire_action[6] = np.float32(self.curr_gripper_position)
+            executed_policy_action[6] = 0.0
         return wire_action, executed_policy_action
 
     def _respond(self, request, policy_action):
@@ -632,6 +749,9 @@ class DroidPolicyServerEnv(gym.Env):
             request, _ = self._next_request(current=None)
         self._current_request = request
         self._current_protocol_obs = request.observation
+        self.eef_control_protocol = self._eef_protocol(request.observation)
+        if self.eef_control_protocol is not None:
+            self._action_step(request.observation)
         initial_pose = self._require_vector(
             request.observation,
             ("observation/cartesian_position", "state.cartesian_position"),
@@ -644,6 +764,7 @@ class DroidPolicyServerEnv(gym.Env):
             "succeed": False,
             "session_id": request.session_id,
             "hil_mode_code": self._hil_mode(request.observation),
+            "eef_control_protocol": self.eef_control_protocol,
         }
 
     def step(self, action):
@@ -653,7 +774,20 @@ class DroidPolicyServerEnv(gym.Env):
         current_protocol_obs = self._current_protocol_obs
         # obs_t labels action_t, whereas hil_mode_code in obs_t labels t-1.
         # Capture/validate before replying and keep this label across the wait.
+        protocol = self._eef_protocol(current_protocol_obs)
+        action_step = self._action_step(current_protocol_obs) if protocol is not None else None
+        action_will_execute = (
+            self._command_flag(current_protocol_obs, "action_will_execute")
+            if protocol is not None else True
+        )
+        if protocol is not None:
+            self._command_flag(current_protocol_obs, "gripper_action_enabled")
         hil_action, hil_action_valid = self._hil_action_label(current_protocol_obs)
+        # Validate v2 targets before replying. This result depends only on the
+        # current request and stays fixed even if obs_t+1 contains another label.
+        intervene_action = None
+        if protocol is not None and hil_action_valid:
+            intervene_action = self._absolute_intervention_action(current_protocol_obs, hil_action)
         wire_action, executed_policy_action = self._respond(current_request, action)
         next_request, boundary = self._next_request(current=current_request)
         self.curr_path_length += 1
@@ -679,21 +813,53 @@ class DroidPolicyServerEnv(gym.Env):
             "transition_valid": True,
             "hil_mode_code": hil_mode_code,
             "hil_action_valid": hil_action_valid,
+            "eef_control_protocol": protocol,
+            "action_step": action_step,
             "policy_wire_action": wire_action,
             "executed_policy_action": executed_policy_action,
         }
         if hil_action is not None:
             info["hil_action"] = hil_action
         if hil_action_valid:
-            info["intervene_action"] = self._intervention_action(
-                current_protocol_obs, next_protocol_obs, hil_action
+            info["intervene_action"] = (
+                intervene_action if intervene_action is not None else
+                self._intervention_action(current_protocol_obs, next_protocol_obs, hil_action)
             )
+            if protocol is not None:
+                info["hil_target_cartesian_position"] = self._require_vector(
+                    current_protocol_obs,
+                    ("observation/hil_target_cartesian_position", "hil_target_cartesian_position"), 6,
+                ).copy()
+                info["hil_gripper_target"] = self._require_vector(
+                    current_protocol_obs,
+                    ("observation/hil_gripper_target", "hil_gripper_target"), 1,
+                ).copy()
         elif hil_action_valid is None and hil_mode_code:
             # A legacy HIL step has no command label. Do not substitute pose
             # differences or store the policy action that DROID overrode.
             info["transition_valid"] = False
             info["transition_invalid_reason"] = "missing_hil_action"
 
+        next_protocol = self._eef_protocol(next_protocol_obs)
+        if protocol != next_protocol:
+            info["transition_valid"] = False
+            info["transition_invalid_reason"] = "eef_control_protocol_changed"
+        elif protocol is not None:
+            try:
+                next_action_step = self._action_step(next_protocol_obs)
+            except ValueError:
+                next_action_step = None
+            info["next_action_step"] = next_action_step
+            if next_action_step != action_step + 1:
+                info["transition_valid"] = False
+                info["transition_invalid_reason"] = "nonconsecutive_action_step"
+        if not action_will_execute:
+            info["transition_valid"] = False
+            info["transition_invalid_reason"] = "preview_only"
+        if not info["transition_valid"]:
+            info.pop("intervene_action", None)
+
+        self.eef_control_protocol = next_protocol
         self._current_request = next_request
         self._current_protocol_obs = next_protocol_obs
         self._current_obs = next_obs
@@ -780,7 +946,17 @@ class DroidGripperPenaltyWrapper(gym.Wrapper):
 
     def step(self, action):
         observation, reward, terminated, truncated, info = self.env.step(action)
-        effective = np.asarray(info.get("intervene_action", action)).reshape(-1)
+        if not info.get("transition_valid", True):
+            # Preview, dropped frames, and session boundaries have no valid
+            # command transition. They must not change the penalty tracker.
+            info["grasp_penalty"] = 0.0
+            return observation, reward, terminated, truncated, info
+        effective = info.get("intervene_action")
+        if effective is None:
+            effective = info.get("executed_policy_action")
+        if effective is None:
+            effective = action
+        effective = np.asarray(effective).reshape(-1)
         command = discretize_gripper_command(effective[-1], deadband=0.0)
         target = self.commanded_state if command == 0 else command
         switched = target != self.commanded_state

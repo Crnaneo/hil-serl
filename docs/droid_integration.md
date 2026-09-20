@@ -8,12 +8,15 @@ HIL-SERL owns inference, reward inference, replay buffers, and learning.
 
 The control path is strictly serialized:
 
-1. DROID captures `obs_t`; the updated EEF HIL client computes its same-step
+1. DROID captures `obs_t` and samples the master in the same acquisition
+   phase. It fixes the current HIL absolute target and its same-step
    `hil_action`/`hil_action_valid` before pushing the observation.
 2. DROID blocks waiting for an action.
 3. HIL-SERL converts the observation and runs the current policy.
 4. HIL-SERL returns one action with shape `(1, 7)`.
-5. DROID submits the target and sleeps for the remainder of the 10 Hz period.
+5. DROID uses the frozen HIL target, or combines the returned policy delta
+   with the exact original `obs_t` pose. Both submit an absolute EEF target
+   through the same NUC path, then sleep for the rest of the 10 Hz period.
 6. DROID pushes `obs_t+1`.
 
 On the HIL-SERL side, `reset()` waits for the first request. `step(action_t)`
@@ -24,8 +27,11 @@ The DROID policy client must use `exec_horizon=1`,
 `control_hz=10`, `action_space=cartesian_velocity`, and
 `hil_drive_master=false` if master following is not wanted. In the updated
 DROID `codex/hil-eef` branch, enabling this setting follows measured slave
-joints; HIL intervention uses the same Cartesian increment path as policy.
-See the new HIL observation contract and current adapter status below.
+joints using the original joint-position follow path. Under
+`absolute_target_obs_delta_v2`, `cartesian_velocity` remains the policy wire
+action type; robot submission uses `cartesian_position` for both policy and
+HIL. The NUC computes one differential IK update from its local feedback.
+This is not a persistent absolute-EEF servo. See the protocol below.
 
 ## Wire protocol
 
@@ -52,6 +58,19 @@ Each DROID request must contain:
 - `observation/gripper_position`: `(1,)`, DROID convention 0=open, 1=closed
 - `observation/force_torque`: `(6,)`, force followed by torque
 - `observation/hil_mode_code`: `(1,)`, previous step, 0=policy and 1=HIL
+- `eef_control_protocol`: `"absolute_target_obs_delta_v2"` (the
+  `observation/`-prefixed alias is also accepted); absent means legacy client
+- `observation/action_step`: int64 `(1,)`, nonnegative control-step index in
+  the current `session_id`; v2 requires consecutive observations for replay
+- `observation/eef_reference_cartesian_position`: float64 `(6,)`, the exact
+  same `obs_t` pose used to build the target; model input stays float32
+- `observation/hil_target_cartesian_position`: `(6,)`, fixed HIL target in
+  base-frame xyz + XYZ Euler, required for valid v2 HIL steps
+- `observation/hil_gripper_target`: `(1,)`, actual HIL gripper target, required
+  for valid v2 HIL steps; 0=open, 1=closed, current measured value=hold
+- `observation/action_will_execute`: bool `(1,)`; v2 preview steps never enter replay
+- `observation/gripper_action_enabled`: bool `(1,)`; disabled means hold for
+  both submitted commands and replay labels
 - `hil_action` / `observation/hil_action`: new EEF HIL client fields, float32 `(6,)`,
   same-step base-frame target error in m/rad, unnormalized and without gripper
 - `hil_action_valid` / `observation/hil_action_valid`: bool `(1,)`, same-step
@@ -117,14 +136,16 @@ rotation maps to `0.06/0.15 = 0.4` of its rotation range. This prevents normal
 policy output from repeatedly saturating DROID's IK clip. Both policy and
 DROID scales are explicit configuration values. Replay stores the normalized
 EEF policy action corresponding to the command actually sent after any DROID
-group-norm limiting. Human labels additionally clip to the learned `[-1,1]`
-action range; larger human commands therefore have saturated replay labels.
+group-norm limiting. For v2 HIL, DROID limits the target to this same
+representable policy range before freezing and sending it. The server verifies
+that the target and label agree; it does not silently clip a larger executed
+target into a smaller replay action.
 
-DROID represents rotational deltas through XYZ Euler components. The adapter
-treats the three small rotational components as a vector while changing
-frames. This agrees with angular-twist semantics to first order; rotations do
-not commute exactly, so the approximation should remain inside DROID's
-0.15-rad per-step rotational bound.
+In v2 the rotational delta is a base-frame rotation vector. DROID forms
+`R_target = Exp(delta_rotation_base) * R_obs_t`; absolute poses on the NUC wire
+still contain XYZ Euler angles. The NUC uses
+`Log(R_target * R_nuc.T)` as the angular error for IK. There is no Euler-angle
+addition or subtraction in the action-label conversion.
 
 Internally, the learned gripper action remains the HIL-SERL three-way command:
 `-1=close`, `0=hold`, `+1=open`. Before the response is sent it is converted to
@@ -186,139 +207,150 @@ remains 19; replacing the zero placeholder changes the input distribution seen
 by existing checkpoints, so training runs that mix pre/post-fix replay data
 should be avoided.
 
-### HIL 动作标签 `hil_action`（DROID 侧新增，2026-09-17）
+### 固定绝对目标与同帧 HIL 标签（v2，2026-09-21）
 
-DROID `codex/hil-eef` 分支的 Evaluation 已在推理前计算本步人工动作，
-将其加入本帧 observation，并让随后执行复用同一次计算结果。本节描述
-DROID 侧已实现的协议；HIL-SERL 适配器现已用该字段生成干预动作标签。
-DROID 的 EEF HIL 启用仍需要真实主臂 URDF、关节零位及坐标系标定配置。
+新协议名为 `absolute_target_obs_delta_v2`。HIL 与 policy 都向 NUC 提交
+从臂 EEF 绝对目标；policy 和 replay 仍使用相对 **原始 obs_t** 的增量。
+NUC 本地状态用于求解控制误差，不替换学习动作的参考状态。
 
-#### 字段、单位和存储路径
-
-| 层级 / 字段 | 类型 / shape | 语义 |
-|---|---|---|
-| Evaluation 原始 `obs["hil_action"]` | float64 `(6,)` | 本步从臂目标 EEF 与本步从臂观测 EEF 的差值 |
-| 请求 `hil_action`、`observation/hil_action` | float32 `(6,)`，两者为别名 | 同一份六维物理量 |
-| 原始 `obs["hil_action_valid"]` | bool 标量 | 本步是否人工接管、差值是否有效 |
-| 请求 `hil_action_valid`、`observation/hil_action_valid` | bool `(1,)`，两者为别名 | 同帧有效标记 |
-| H5 `observation/hil_action` | 每控制步六维 | 与该行 observation 对应的 HIL 差值 |
-| H5 `observation/hil_action_valid` | 每控制步 0 / 1 | 有效性掩码 |
-
-动作排列及公式：
-
-```python
-# 从臂基座坐标系；未归一化、未限幅；不含夹爪。
-hil_action = [delta_x, delta_y, delta_z, delta_rx, delta_ry, delta_rz]
-
-delta_p = p_target - p_obs                          # m
-# R_obs 由本帧 observation/cartesian_position[3:6] 的 XYZ Euler 构造。
-delta_theta = Rotation.from_matrix(R_target @ R_obs.T).as_rotvec()  # rad
-```
-
-- 前三维是目标位置减去本帧实测位置，单位米。
-- 后三维是基座系旋转向量，单位弧度，不能用 Euler 角逐项相减代替。
-- 这是请求执行的目标差值；不表示 `obs_t+1 - obs_t` 的实际完成位移。
-- `hil_action` 不包含夹爪，也不是 DROID 的七维归一化 wire action。
-  DROID 真正提交的动作另存于 H5 `action/command_action`：
-  `[6D normalized EEF, gripper_position]`，夹爪为 `[0,1]` 绝对目标，0=开、1=闭。
-- policy 模式或关闭 HIL 时：六维零向量，`hil_action_valid=False`。
-  刚进入 HIL 时会重抓主从臂 EEF 原点，因此差值可为零，但 valid 为 True。
-- 主臂停住、从臂尚未到目标时，差值仍随本帧从臂反馈更新，保留未完成的目标残差。
-
-请求示例：
-
-```python
-{
-    "hil_action": np.array([0.01, -0.002, 0.0, 0.0, 0.03, 0.0], dtype=np.float32),
-    "observation/hil_action": ...,       # 同一数组的别名
-    "hil_action_valid": np.array([True], dtype=np.bool_),
-    "observation/hil_action_valid": ..., # 同一标记的别名
-}
-```
-
-#### 同帧时序与 10 Hz
+#### 两路目标与动作语义
 
 ```text
-获取 obs_t
-→ 读取本步 HIL 状态，必要时重抓原点
-→ 主臂 FK / EEF 映射 → 从臂目标 EEF
-→ 用 obs_t 的 EEF 求差，写入 obs_t.hil_action / hil_action_valid
-→ 发送 obs_t 给 HIL-SERL，等待 policy 响应
-→ 若本步为 HIL，复用已计算的人工动作，经统一预处理后提交 NUC
-→ 记录本步 observation 和 action，补齐周期
-→ 获取 obs_t+1
+HIL（获取 obs_t 的阶段）：
+主臂关节快照 → 原主从关节映射 → 从臂目标关节 q_target
+→ 从臂 FK → 原始从臂 EEF 目标
+→ 相对 obs_t 求差、限制到 policy 可表示范围 → 固定最终 EEF 目标
+→ hil_action_t = 最终目标相对 obs_t 的六维物理差值
+
+Policy：
+obs_t → 模型输出归一化 EEF 系增量
+→ HIL-SERL 将平移/旋转向量转到基座系并按 DROID 尺度编码
+→ 客户端用同一 obs_t 的精确位姿合成最终 EEF 绝对目标
+
+共同下游：
+绝对 EEF 目标 → NUC 读取反馈 B → 计算目标相对 B 的误差
+→ 共同限幅/差分 IK → q_B + Δq → 同一关节目标 worker → Franka
 ```
 
-Web 默认 `control_hz=10`，约每 100 ms 更新一次提交给 NUC 的目标；
-实际周期受推理、通信和日志耗时影响。Franka 底层持续执行运动，目标提交
-不等于已到位。`exec_horizon=1` 时每步请求携带本步标签；若配置多步
-chunk，仍只在实际发出推理请求时发送当帧 observation，H5 则每步记录。
+从臂 FK 的输入是映射后的**从臂目标关节角**，不是主臂关节角直接套入
+从臂模型。需核对从臂 FK 的 TCP 与 Franka 观测的 EEF 定义；本方案不需要
+使用主臂 FK 来定义人工 EEF 意图。从臂带动主臂仍使用原关节位置跟随。
 
-**时序区别：** 请求 `obs_t` 中的 `hil_action` 和 `hil_action_valid` 属于
-第 t 步；保留兼容的 `observation/hil_mode_code` 仍属于第 t−1 步。
-构造 `(s_t, a_t, s_t+1)` 时，需要保留 **current request / obs_t** 的
-HIL 标签，等到 `obs_t+1` 到达后使用；不能取 next request 的
-`hil_action` 填入上一条 transition。
+服务端 metadata 提供：
 
-#### HIL-SERL 适配行为
+- `policy_eef_delta_scale`：六元素 JSON 数值列表，默认
+  `[0.01, 0.01, 0.01, 0.06, 0.06, 0.06]`，EEF 系米/弧度；
+- `eef_control_protocol`：`absolute_target_obs_delta_v2`；
+- `hil_gripper_action_space`：`discrete_open_close_hold`；
+- `hil_gripper_deadband`：默认 `0.01`，用于客户端在固定目标前将
+  人工夹爪意图转换为 open/close/hold。
 
-`examples/experiments/demo/droid_env.py::step()` 在响应当前请求之前读取并
-保存 **obs_t** 的 `hil_action` / `hil_action_valid`；收到 `obs_t+1` 后，
-用保存的标签构造该 transition 的 `info["intervene_action"]`，不再用
-机械臂观测位姿差反推人工动作。支持带 `observation/` 前缀和无前缀的别名，
-优先读取带前缀字段；字段必须成对提供，维度错误、非有限值或非 0/1 有效
-标记会在回复动作前报错。
+客户端先将原始 HIL 目标相对 `obs_t` 的差值转到 EEF 系，按 policy
+六维范围限制，再施加 DROID 平移/旋转组范数限制，重建并固定最终目标。
+原始 FK 目标与最终提交目标分开记录；`hil_action` 标签只对应后者。
+这样不会出现“机械臂收到较大目标，replay 却悄悄裁成较小动作”。
 
-1. `hil_action_valid=True` 表示当前步人工介入，包括有效的全零动作；
-   `False` 表示策略控制。两者都不依赖下一帧的 HIL 标签或旧模式码。
-2. 原始六维物理差值保留在 `info["hil_action"]` 中用于诊断。转换时先
-   除以 DROID 尺度（默认 `[0.075 m]*3 + [0.15 rad]*3`），逐分量 clip
-   到 `[-1,1]`，再分别对平移/旋转三维向量做单位范数限幅，最后乘回
-   DROID 尺度，匹配 DROID 预处理和 IK 限幅的顺序。
-3. 使用 **obs_t** 的绝对 EEF 姿态，以 `R_base_eef.T` 将两个三维向量
-   转到 EEF 系，再除以 HIL-SERL action scale（默认平移 0.01 m、旋转
-   0.06 rad），最终逐分量 clip 到模型的 `[-1,1]` 范围。人工指令超出
-   模型范围时，replay 标签会饱和，不能据此精确恢复较大的原始命令。
-   旋转标签直接按 rotation vector 处理，不转为 Euler delta。
-4. 六维字段不提供夹爪目标，**仅夹爪保留原观测差分策略**：DROID 夹爪
-   位置增加超过 deadband 为 `-1=close`，减小为 `+1=open`，其余为
-   `0=hold`。这仍是夹爪实测变化的估计，不是同步人工夹爪目标。
-5. 字段仅用于动作标签和诊断，不追加到 19 维 proprio 输入。
+#### 标签字段
 
-旧客户端完全不提供这对字段时，`info["hil_action_valid"]=None`，且不
-生成 `info["hil_action"]`，与有效零动作和策略模式的 `False` 明确区分。
-此时仅用 next request 的旧 `hil_mode_code` 判断上一动作是否被人工覆盖：
-策略步骤正常入库；人工步骤返回 `transition_valid=False` 和
-`transition_invalid_reason="missing_hil_action"`，由现有 actor/采集脚本
-跳过入库，通信及 episode 继续。不会回退到位姿差，也不会将被覆盖的策略
-动作误存为人工动作。采集人工演示或干预数据需使用提供新字段的 DROID。
+```python
+# Base frame, physical units, no gripper or normalization.
+hil_action = [delta_x, delta_y, delta_z, delta_rx, delta_ry, delta_rz]
+delta_p = p_target - p_obs_t                                    # metres
+delta_r = (R_target * R_obs_t.inv()).as_rotvec()                  # radians
+```
 
-DROID H5 metadata 用
-`observation_hil_action_semantics=same_step_target_minus_observed_eef_unscaled_base_m_rad_v1`
-标记该观测协议。完整 DROID 实现说明见相邻仓库
+`hil_action` / `observation/hil_action` 为 float32 `(6,)`；
+`hil_action_valid` / `observation/hil_action_valid` 为 bool `(1,)`。
+`hil_action` 是**最终固定目标的原始物理差值**；它未归一化，但其对应目标
+已完成上述幅度限制。不要把它与限制前的原始 FK 目标误差混为一谈。
+旋转是基座系 rotation vector，不能用 Euler 分量相减。
+
+协议另携带同一采样的 `eef_reference_cartesian_position`（float64），
+以及 `hil_target_cartesian_position`（xyz + XYZ Euler）和
+`hil_gripper_target`。精确参考位姿只供命令语义转换和校验，不增加模型
+19 维 proprio 输入。服务端校验该参考位姿与原 float32 观测一致。
+
+Policy 步骤 `hil_action_valid=False`；HIL 有效零动作仍为 `True`，包括
+接管初始步。动作表示请求目标，始终不使用 `obs_t+1 - obs_t` 的实际位移。
+`hil_gripper_target` 必须能由 policy 的三态夹爪准确表示：
+
+| DROID 目标 | Replay 夹爪动作 |
+|---|---|
+| 0，且不同于本步观测值 | +1：open |
+| 1，且不同于本步观测值 | −1：close |
+| 本步观测值 | 0：hold |
+
+客户端根据主臂映射得到的连续夹爪意图相对上次明确意图的变化，超过
+deadband 时选择 open/close 端点，并锁存 0/1 目标，直到主臂给出新的
+反向意图。每次进入 HIL 重置锁存；尚无明确变化时保持本步观测值。
+主臂夹爪停住后，不会因为从臂反馈越过原连续中间目标而自动反向，避免
+在 open/close 之间振荡。线上 `hil_gripper_target` 始终为实际提交目标。
+
+夹爪没有到位、实际还在反方向运动，都不改变这个命令标签。
+`gripper_action_enabled=False` 时，两路提交和 replay 都保持 hold。
+任意其他连续中间夹爪目标不属于本 policy 的动作空间，v2 会明确拒绝。
+
+#### 同帧采样、提交与 replay 时序
+
+```text
+获取 obs_t，并在同一采集阶段读取主臂
+→ 固定本步 HIL 目标、hil_action_t、夹爪目标、action_step=t
+→ 随 obs_t 一起请求 policy
+→ HIL-SERL 保存当前请求的标签，再回复 policy 动作
+→ DROID 选择本步已固定的 HIL 目标或由 obs_t 合成的 policy 目标
+→ 经共同绝对目标链路提交 NUC，记录并补齐周期
+→ 获取 obs_t+1；HIL-SERL 校验 session 与 action_step=t+1
+→ env.step() 返回；存入 (obs_t, action_t, reward_t, obs_t+1)
+```
+
+HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步目标；新的
+主臂意图在下一控制步采样。主臂与从臂采样处于同一阶段，不代表两套
+硬件具有完全相同的采样时间戳。
+
+`hil_action_t` 随 **obs_t** 发送，不需要 NUC 反馈，也不晚移一帧。
+等到 `obs_t+1` 后入库，是为了凑齐 transition。NUC 返回的局部 EEF
+误差是另一份控制诊断量，不可拿来替换 `obs_t` 对应的动作标签。
+旧 `hil_mode_code` 仍表示前一步，仅用于兼容；v2 是否 HIL 由当前请求
+的 `hil_action_valid` 决定。
+
+协议要求 `exec_horizon=1`，每控制步都有一个请求；默认目标更新频率
+10 Hz，实际周期仍受推理、通信、日志与硬件状态影响。共享下游链路
+并不能保证硬件每步都执行完整，也不能消除 NUC worker 队列等待。
+
+#### HIL-SERL 校验与入库
+
+`DroidPolicyServerEnv.step()` 在响应之前保存当前请求标签，并验证：
+
+1. 固定目标相对精确 `obs_t` 的位置差/旋转向量必须与 `hil_action` 一致；
+2. 将两组三维向量用 `R_obs_t.T` 转到 EEF 系，再除以 policy 六维
+   action scale；结果必须在 policy 范围内，并满足 DROID 组范数限制；
+3. 只允许浮点舍入级别的边界修正；目标不匹配、不可表示的幅度或夹爪
+   目标、缺失必要字段，都在回复前明确报错，禁止通过重裁标签掩盖；
+4. 同一 connection/session 下下一请求的 `action_step` 必须恰好加 1。
+   重复、跳步、缺少下一步编号或协议切换，当前 transition 标记 invalid；
+   断连或 session 切换也不保存没有对应 next_obs 的最后一条 transition；
+5. `action_will_execute=False` 表示 preview，`transition_valid=False`，
+   `transition_invalid_reason="preview_only"`，不会写入 demo 或 online replay。
+
+合法 HIL 标签转换结果在 `info["intervene_action"]` 中，七维 EEF 系
+归一化动作含三态夹爪。原始 `hil_action`、固定目标、夹爪目标和
+`action_step` 保留在 info 用于诊断。actor 及 `record_demos.py` 使用
+该命令动作入库；字段不追加到神经网络 observation 中。
+
+`HIL_ALIGN_ACTION_DELAY=1` 与 v2 明确不兼容：适配器识别新协议时拒绝，
+actor 也有启动检查。必须使用默认的 `0`，禁止再次平移自主动作。
+人工动作不施加旧 1.6 增益；`HIL_INTERVENTION_ACTION_GAIN` 不再读取。
+
+#### 旧客户端兼容
+
+没有 `eef_control_protocol` 的旧客户端保持既有行为：同帧 `hil_action`
+经旧 DROID 限幅及 policy 范围裁剪后转换；夹爪仍由前后实测差值估计。
+缺少整对 HIL 标签时，旧模式码判为人工覆盖的 transition 会以
+`missing_hil_action` 跳过，不会退回用实测 EEF 位移伪造标签。
+这些旧语义不具备 v2 的目标一致性保证，应与 v2 数据分开采集和训练。
+
+完整客户端和 NUC 实现见相邻仓库
 [Evaluation EEF HIL 文档](../../droid-infra/docs/evaluation_hil_eef.md)。
-
-**Replay routing:**
-
-`observation/hil_mode_code` is control metadata rather than a neural-network
-input and remains previous-step metadata. A valid same-step `hil_action` from
-`obs_t` produces `intervene_action` for `(s_t, a_t, s_t+1)`. The actor uses this
-action in both the online and intervention replay buffers. Session boundaries
-without a next observation still invalidate the transition even if a HIL label
-was available.
-
-`train_rlpd.py` 的 actor 与 learner 已移除人工动作幅度补偿，在线干预和
-离线 demo 均不再乘以 1.6；旧 `HIL_INTERVENTION_ACTION_GAIN` 环境变量
-不再读取。`record_demos.py` 同样保存由当前帧 `hil_action` 转换得到的
-`intervene_action`（七维、EEF 系归一化动作，含夹爪），原始六维
-`hil_action` 保留在 transition 的 `infos` 中，不用位姿差重建机械臂动作。
-有效零动作照常录制，缺少人工标签的 transition 跳过。
-
-actor 默认 `HIL_ALIGN_ACTION_DELAY=0`，使策略与人工命令都按
-`(obs_t, action_t, obs_t+1)` 入库；旧版只平移自主动作的实验可显式设为 1。
-启动新训练前应清除旧启动环境中的时序平移覆盖值，或显式设为 0。
-旧位姿差标签、已放大的 replay 与新命令标签语义不同，不应直接混合训练；
-新任务应重新采集 demo 并使用新的 replay/checkpoint 目录。
 
 ## Markov alignment and 10 Hz deadline
 

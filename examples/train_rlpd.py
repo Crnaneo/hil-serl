@@ -540,9 +540,11 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
     # 新 DROID hil_action 和策略动作均为 obs_t 对应的命令标签，默认直接
     # 保存 (obs_t, action_t, obs_t+1)。机器人运动未在一拍内完成不改变标签时序。
-    # 旧版仅平移自主动作的实验仍可通过 HIL_ALIGN_ACTION_DELAY=1 显式启用，
-    # 但它不对人工命令作相同平移，不适合作为新 HIL 协议的默认设置。
+    # v2 绝对目标协议已在 obs_t 阶段固定命令，禁止再次平移自主动作。
+    # 旧客户端的显式时序实验仍保留，但不得用于 v2 数据。
     _align_delay = os.environ.get("HIL_ALIGN_ACTION_DELAY", "0") == "1"
+    if _align_delay and getattr(env.unwrapped, "eef_control_protocol", None) == "absolute_target_obs_delta_v2":
+        raise ValueError("HIL_ALIGN_ACTION_DELAY=1 is incompatible with absolute_target_obs_delta_v2")
     # 在途的上一条自主命令，等待与它真正造成的下一条转移配对；
     # 字段：action(EEF 执行动作) / grasp_penalty(该命令对应的夹爪惩罚)
     _pending_auto = None
@@ -673,6 +675,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
             # DROID 环境用 obs_t.hil_action_valid 判断本步接管，并将
             # obs_t.hil_action 转成 EEF 系归一化动作；此处直接用于 replay。
+            # 此时已拿到 obs_t+1，只是在凑齐 transition；绝不再晚移标签。
             if transition_valid and "intervene_action" in info:
                 actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
                 if learned_single_gripper:
