@@ -7,6 +7,8 @@ import datetime
 from absl import app, flags
 
 from experiments.mappings import CONFIG_MAPPING
+from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL
+from experiments.demo.two_frame_replay import TwoFrameReplay
 
 #人类数据的录制（训练机器人要用的，录制成功轨迹）
 
@@ -27,7 +29,7 @@ flags.DEFINE_boolean(
 
 def _assert_images_valid(obs, label):
     for key, value in obs.items():
-        if isinstance(value, np.ndarray) and value.ndim == 3:
+        if isinstance(value, np.ndarray) and value.ndim in (3, 4):
             if value.size == 0 or int(value.max()) == 0:
                 raise RuntimeError(f"{label}.{key} is an all-black image; aborting demo recording")
 
@@ -101,15 +103,26 @@ def main(_):
     pbar = tqdm(total=success_needed, initial=success_count)
     trajectory = []
     returns = 0
+    two_frame_replay = (
+        TwoFrameReplay(config.discount)
+        if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+        else None
+    )
+    if two_frame_replay is not None:
+        for transition in transitions:
+            if (transition.get("infos") or {}).get("replay_observation_delay_steps") != 2:
+                raise ValueError("Existing demo cache contains one-frame data; start without --load_cache")
     
     while success_count < success_needed:
         actions = np.zeros(env.action_space.sample().shape) 
         next_obs, rew, done, truncated, info = env.step(actions)
         returns += rew
+        if two_frame_replay is not None and info.get("eef_control_protocol") != EEF_CONTROL_PROTOCOL:
+            raise ValueError("Two-frame demo recording requires the DROID v3 EEF control protocol")
         transition_valid = bool(info.get("transition_valid", True))
         if transition_valid:
-            # DROID obs_t.hil_action is a 6-D unscaled base-frame label.
-            # The environment converts it once to the 7-D EEF replay action
+            # DROID obs_t.hil_action is a 6-D normalized base-frame label.
+            # The environment rotates/rescales it once to the 7-D EEF replay action
             # (including gripper) in intervene_action. Save that command as-is.
             if info.get("hil_action_valid", False):
                 actions = info["intervene_action"]
@@ -117,29 +130,36 @@ def main(_):
                 actions = info.get(
                     "intervene_action", info.get("executed_policy_action", actions)
                 )
-            _assert_images_valid(obs, "observations")
-            _assert_images_valid(next_obs, "next_observations")
-
-            transition = copy.deepcopy(
-                dict(
-                    observations=obs,
-                    actions=actions,
-                    next_observations=next_obs,
-                    rewards=rew,
-                    masks=float(info.get("bootstrap_mask", 1.0 - done)),
-                    dones=bool(done or info.get("bootstrap_mask") == 0.0),
-                    infos=info,
-                )
+            current = dict(
+                observations=obs,
+                actions=np.asarray(actions).copy(),
+                next_observations=next_obs,
+                rewards=rew,
+                masks=float(info.get("bootstrap_mask", 1.0 - done)),
+                dones=bool(done or truncated or info.get("bootstrap_mask") == 0.0),
+                infos=info.copy(),
             )
-            trajectory.append(transition)
+            transition = (
+                two_frame_replay.push(current)
+                if two_frame_replay is not None and info.get("eef_control_protocol") == EEF_CONTROL_PROTOCOL
+                else current
+            )
+            if transition is not None:
+                _assert_images_valid(transition["observations"], "observations")
+                _assert_images_valid(transition["next_observations"], "next_observations")
+                trajectory.append(copy.deepcopy(transition))
+        elif two_frame_replay is not None:
+            two_frame_replay.reset()
         
         pbar.set_description(f"Return: {returns}")
 
         obs = next_obs
         if done or truncated:
+            if two_frame_replay is not None:
+                two_frame_replay.reset()
             succeeded = bool(info.get("succeed", False))
 
-            if succeeded:
+            if succeeded and trajectory:
                 for transition in trajectory:
                     transitions.append(copy.deepcopy(transition))
                 success_count += 1
@@ -152,7 +172,7 @@ def main(_):
                 # 每轮成功轨迹正式入库后刷新缓存，写入耗时由复位窗口吸收
                 _save_cache(transitions, success_count)
             else:
-                print("DROID session ended without success; trajectory discarded.")
+                print("DROID session has no complete successful two-frame trajectory; discarded.")
             trajectory = []
             returns = 0
 

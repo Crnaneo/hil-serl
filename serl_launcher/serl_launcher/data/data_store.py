@@ -25,6 +25,7 @@ from serl_launcher.data.replay_buffer import ReplayBuffer
 from serl_launcher.data.memory_efficient_replay_buffer import (
     MemoryEfficientReplayBuffer,
 )
+from serl_launcher.data.explicit_next_image_replay_buffer import ExplicitNextImageReplayBuffer
 
 from agentlace.data.data_store import DataStoreBase
 
@@ -122,6 +123,33 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
     # NOTE: method for DataStoreBase
     def get_latest_data(self, from_id: int):
         raise NotImplementedError  # TODO
+
+
+class ExplicitNextImageReplayBufferDataStore(ExplicitNextImageReplayBuffer, DataStoreBase):
+    """Thread-safe replay for delayed observations and sparse HIL demos."""
+
+    def __init__(self, observation_space, action_space, capacity, image_keys,
+                 include_grasp_penalty=False):
+        ExplicitNextImageReplayBuffer.__init__(
+            self, observation_space, action_space, capacity, image_keys,
+            include_grasp_penalty=include_grasp_penalty,
+        )
+        DataStoreBase.__init__(self, capacity)
+        self._lock = Lock()
+
+    def insert(self, *args, **kwargs):
+        with self._lock:
+            return super().insert(*args, **kwargs)
+
+    def sample(self, *args, **kwargs):
+        with self._lock:
+            return super().sample(*args, **kwargs)
+
+    def latest_data_id(self):
+        return self._insert_index
+
+    def get_latest_data(self, from_id: int):
+        raise NotImplementedError
 
 
 def populate_data_store(

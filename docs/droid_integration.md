@@ -21,17 +21,26 @@ The control path is strictly serialized:
 
 On the HIL-SERL side, `reset()` waits for the first request. `step(action_t)`
 replies to that request and blocks until `obs_t+1`, preserving the Gym
-transition alignment used by the existing actor and replay code.
+step boundary. The actor and demo recorder write the transition after
+`obs_t+2` arrives; DROID continues sending an action on every observation.
 
 The DROID policy client must use `exec_horizon=1`,
 `control_hz=10`, `action_space=cartesian_velocity`, and
 `hil_drive_master=false` if master following is not wanted. In the updated
 DROID `codex/hil-eef` branch, enabling this setting follows measured slave
 joints using the original joint-position follow path. Under
-`absolute_target_obs_delta_v2`, `cartesian_velocity` remains the policy wire
+`absolute_target_obs_normalized_action_v3`, `cartesian_velocity` remains the policy wire
 action type; robot submission uses `cartesian_position` for both policy and
 HIL. The NUC computes one differential IK update from its local feedback.
 This is not a persistent absolute-EEF servo. See the protocol below.
+
+The server advertises `eef_target_limit_mode=unbounded` by default, matching
+the current DROID NUC default (`DROID_EEF_UNLIMITED_TARGETS=1`). Set
+`HIL_SERL_EEF_TARGET_LIMIT_MODE=bounded` only when the NUC is configured for
+bounded targets too. This mode does not enlarge the HIL-SERL policy action
+box: its existing scale is 1 cm / 0.06 rad per axis. A human target outside
+that representable range is rejected before being recorded rather than
+silently clipped into a false training label.
 
 ## Wire protocol
 
@@ -58,21 +67,22 @@ Each DROID request must contain:
 - `observation/gripper_position`: `(1,)`, DROID convention 0=open, 1=closed
 - `observation/force_torque`: `(6,)`, force followed by torque
 - `observation/hil_mode_code`: `(1,)`, previous step, 0=policy and 1=HIL
-- `eef_control_protocol`: `"absolute_target_obs_delta_v2"` (the
+- `eef_control_protocol`: `"absolute_target_obs_normalized_action_v3"` (the
   `observation/`-prefixed alias is also accepted); absent means legacy client
 - `observation/action_step`: int64 `(1,)`, nonnegative control-step index in
-  the current `session_id`; v2 requires consecutive observations for replay
+  the current `session_id`; v3 requires consecutive observations for replay
 - `observation/eef_reference_cartesian_position`: float64 `(6,)`, the exact
   same `obs_t` pose used to build the target; model input stays float32
 - `observation/hil_target_cartesian_position`: `(6,)`, fixed HIL target in
-  base-frame xyz + XYZ Euler, required for valid v2 HIL steps
+  base-frame xyz + XYZ Euler, required for valid v3 HIL steps
 - `observation/hil_gripper_target`: `(1,)`, actual HIL gripper target, required
-  for valid v2 HIL steps; 0=open, 1=closed, current measured value=hold
-- `observation/action_will_execute`: bool `(1,)`; v2 preview steps never enter replay
+  for valid v3 HIL steps; 0=open, 1=closed, current measured value=hold
+- `observation/action_will_execute`: bool `(1,)`; v3 preview steps never enter replay
 - `observation/gripper_action_enabled`: bool `(1,)`; disabled means hold for
   both submitted commands and replay labels
 - `hil_action` / `observation/hil_action`: new EEF HIL client fields, float32 `(6,)`,
-  same-step base-frame target error in m/rad, unnormalized and without gripper
+  same-step base-frame target error divided by DROID's `0.075 m / 0.15 rad`
+  scale, normalized with the same semantics as policy wire actions and without gripper
 - `hil_action_valid` / `observation/hil_action_valid`: bool `(1,)`, same-step
   intervention validity; older clients omit both pairs (missing HIL labels are
   excluded from replay, as described below)
@@ -136,12 +146,12 @@ rotation maps to `0.06/0.15 = 0.4` of its rotation range. This prevents normal
 policy output from repeatedly saturating DROID's IK clip. Both policy and
 DROID scales are explicit configuration values. Replay stores the normalized
 EEF policy action corresponding to the command actually sent after any DROID
-group-norm limiting. For v2 HIL, DROID limits the target to this same
+group-norm limiting. For v3 HIL, DROID limits the target to this same
 representable policy range before freezing and sending it. The server verifies
 that the target and label agree; it does not silently clip a larger executed
 target into a smaller replay action.
 
-In v2 the rotational delta is a base-frame rotation vector. DROID forms
+In v3 the rotational delta is a base-frame rotation vector. DROID forms
 `R_target = Exp(delta_rotation_base) * R_obs_t`; absolute poses on the NUC wire
 still contain XYZ Euler angles. The NUC uses
 `Log(R_target * R_nuc.T)` as the angular error for IK. There is no Euler-angle
@@ -207,9 +217,9 @@ remains 19; replacing the zero placeholder changes the input distribution seen
 by existing checkpoints, so training runs that mix pre/post-fix replay data
 should be avoided.
 
-### 固定绝对目标与同帧 HIL 标签（v2，2026-09-21）
+### 固定绝对目标与同帧归一化 HIL 标签（v3，2026-09-23）
 
-新协议名为 `absolute_target_obs_delta_v2`。HIL 与 policy 都向 NUC 提交
+新协议名为 `absolute_target_obs_normalized_action_v3`。HIL 与 policy 都向 NUC 提交
 从臂 EEF 绝对目标；policy 和 replay 仍使用相对 **原始 obs_t** 的增量。
 NUC 本地状态用于求解控制误差，不替换学习动作的参考状态。
 
@@ -220,7 +230,7 @@ HIL（获取 obs_t 的阶段）：
 主臂关节快照 → 原主从关节映射 → 从臂目标关节 q_target
 → 从臂 FK → 原始从臂 EEF 目标
 → 相对 obs_t 求差、限制到 policy 可表示范围 → 固定最终 EEF 目标
-→ hil_action_t = 最终目标相对 obs_t 的六维物理差值
+→ hil_action_t = 最终目标相对 obs_t 的六维物理差值 / DROID 0.075/0.15
 
 Policy：
 obs_t → 模型输出归一化 EEF 系增量
@@ -240,7 +250,7 @@ obs_t → 模型输出归一化 EEF 系增量
 
 - `policy_eef_delta_scale`：六元素 JSON 数值列表，默认
   `[0.01, 0.01, 0.01, 0.06, 0.06, 0.06]`，EEF 系米/弧度；
-- `eef_control_protocol`：`absolute_target_obs_delta_v2`；
+- `eef_control_protocol`：`absolute_target_obs_normalized_action_v3`；
 - `hil_gripper_action_space`：`discrete_open_close_hold`；
 - `hil_gripper_deadband`：默认 `0.01`，用于客户端在固定目标前将
   人工夹爪意图转换为 open/close/hold。
@@ -253,16 +263,18 @@ obs_t → 模型输出归一化 EEF 系增量
 #### 标签字段
 
 ```python
-# Base frame, physical units, no gripper or normalization.
-hil_action = [delta_x, delta_y, delta_z, delta_rx, delta_ry, delta_rz]
+# Base frame, normalized DROID action, no gripper.
+hil_action = [delta_x/0.075, delta_y/0.075, delta_z/0.075,
+              delta_rx/0.15, delta_ry/0.15, delta_rz/0.15]
 delta_p = p_target - p_obs_t                                    # metres
 delta_r = (R_target * R_obs_t.inv()).as_rotvec()                  # radians
 ```
 
 `hil_action` / `observation/hil_action` 为 float32 `(6,)`；
 `hil_action_valid` / `observation/hil_action_valid` 为 bool `(1,)`。
-`hil_action` 是**最终固定目标的原始物理差值**；它未归一化，但其对应目标
-已完成上述幅度限制。不要把它与限制前的原始 FK 目标误差混为一谈。
+`hil_action` 是**最终固定目标的归一化 DROID 命令标签**；其对应目标已完成
+上述幅度限制。物理差值通过逐项乘 `[0.075]*3 + [0.15]*3` 恢复，不要把它
+与限制前的原始 FK 目标误差混为一谈。
 旋转是基座系 rotation vector，不能用 Euler 分量相减。
 
 协议另携带同一采样的 `eef_reference_cartesian_position`（float64），
@@ -288,7 +300,7 @@ deadband 时选择 open/close 端点，并锁存 0/1 目标，直到主臂给出
 
 夹爪没有到位、实际还在反方向运动，都不改变这个命令标签。
 `gripper_action_enabled=False` 时，两路提交和 replay 都保持 hold。
-任意其他连续中间夹爪目标不属于本 policy 的动作空间，v2 会明确拒绝。
+任意其他连续中间夹爪目标不属于本 policy 的动作空间，v3 会明确拒绝。
 
 #### 同帧采样、提交与 replay 时序
 
@@ -300,7 +312,8 @@ deadband 时选择 open/close 端点，并锁存 0/1 目标，直到主臂给出
 → DROID 选择本步已固定的 HIL 目标或由 obs_t 合成的 policy 目标
 → 经共同绝对目标链路提交 NUC，记录并补齐周期
 → 获取 obs_t+1；HIL-SERL 校验 session 与 action_step=t+1
-→ env.step() 返回；存入 (obs_t, action_t, reward_t, obs_t+1)
+→ env.step() 返回；照常下发 action_t+1
+→ 获取 obs_t+2；存入 (obs_t, action_t, 两步回报, obs_t+2)
 ```
 
 HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步目标；新的
@@ -308,9 +321,11 @@ HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步�
 硬件具有完全相同的采样时间戳。
 
 `hil_action_t` 随 **obs_t** 发送，不需要 NUC 反馈，也不晚移一帧。
-等到 `obs_t+1` 后入库，是为了凑齐 transition。NUC 返回的局部 EEF
+`env.step()` 仍在 `obs_t+1` 返回，但训练和演示录制会继续等待下一条
+有效请求，才以 `obs_t+2` 作为 `next_observations` 入库。期间正常下发
+`action_t+1`，不跳过控制周期。NUC 返回的局部 EEF
 误差是另一份控制诊断量，不可拿来替换 `obs_t` 对应的动作标签。
-旧 `hil_mode_code` 仍表示前一步，仅用于兼容；v2 是否 HIL 由当前请求
+旧 `hil_mode_code` 仍表示前一步，仅用于兼容；v3 是否 HIL 由当前请求
 的 `hil_action_valid` 决定。
 
 协议要求 `exec_horizon=1`，每控制步都有一个请求；默认目标更新频率
@@ -321,8 +336,9 @@ HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步�
 
 `DroidPolicyServerEnv.step()` 在响应之前保存当前请求标签，并验证：
 
-1. 固定目标相对精确 `obs_t` 的位置差/旋转向量必须与 `hil_action` 一致；
-2. 将两组三维向量用 `R_obs_t.T` 转到 EEF 系，再除以 policy 六维
+1. 将 `hil_action` 乘 DROID `0.075/0.15` 后，必须与固定目标相对精确
+   `obs_t` 的位置差/旋转向量一致；
+2. 将恢复后的两组三维物理向量用 `R_obs_t.T` 转到 EEF 系，再除以 policy 六维
    action scale；结果必须在 policy 范围内，并满足 DROID 组范数限制；
 3. 只允许浮点舍入级别的边界修正；目标不匹配、不可表示的幅度或夹爪
    目标、缺失必要字段，都在回复前明确报错，禁止通过重裁标签掩盖；
@@ -337,7 +353,15 @@ HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步�
 `action_step` 保留在 info 用于诊断。actor 及 `record_demos.py` 使用
 该命令动作入库；字段不追加到神经网络 observation 中。
 
-`HIL_ALIGN_ACTION_DELAY=1` 与 v2 明确不兼容：适配器识别新协议时拒绝，
+两帧 replay 使用 `reward_t + γ reward_t+1`，非终止 bootstrap 系数为
+`γ²`；图像也显式保存 `obs_t+2`，不能再用相邻 replay 记录推断下一帧。
+一帧旧数据不与两帧数据混合，加载旧演示或 replay 文件会报错。
+当前配对保留 `obs_t` 的 HIL/policy 命令标签，但 `obs_t+2` 也受到
+`action_t+1` 影响；因此它是延迟归因的训练约定，并非证明单个动作
+独立决定两帧后的状态。断连、跳步、无效请求及 episode 边界会丢弃
+无法凑齐两帧的尾部样本。
+
+`HIL_ALIGN_ACTION_DELAY=1` 与 v3 明确不兼容：适配器识别新协议时拒绝，
 actor 也有启动检查。必须使用默认的 `0`，禁止再次平移自主动作。
 人工动作不施加旧 1.6 增益；`HIL_INTERVENTION_ACTION_GAIN` 不再读取。
 
@@ -347,19 +371,19 @@ actor 也有启动检查。必须使用默认的 `0`，禁止再次平移自主�
 经旧 DROID 限幅及 policy 范围裁剪后转换；夹爪仍由前后实测差值估计。
 缺少整对 HIL 标签时，旧模式码判为人工覆盖的 transition 会以
 `missing_hil_action` 跳过，不会退回用实测 EEF 位移伪造标签。
-这些旧语义不具备 v2 的目标一致性保证，应与 v2 数据分开采集和训练。
+这些旧语义不具备 v3 的目标一致性保证，应与 v3 数据分开采集和训练。
 
 完整客户端和 NUC 实现见相邻仓库
-[Evaluation EEF HIL 文档](../../droid-infra/docs/evaluation_hil_eef.md)。
+[Evaluation EEF HIL v3 文档](../../droid-infra/docs/evaluation_hil_eef.md)。
 
 ## Markov alignment and 10 Hz deadline
 
-The transition builder never performs a second observation read. It holds the
-request containing `s_t`, sends `a_t` exactly once, and does not return from
-`step(a_t)` until the next client request arrives. Consequently the replay
-tuple is exactly `(s_t, a_t, s_{t+1})`. A disconnect after `a_t` but before a
-next observation produces `transition_valid=false`, and that incomplete tuple
-is not stored.
+The environment never performs an extra observation read: `step(a_t)` returns
+when the next client request supplies `s_{t+1}`. The actor and demo recorder
+keep that same-frame action label and wait for the following request before
+storing `(s_t, a_t, s_{t+2})`. The client still sends `a_{t+1}` on schedule,
+so the second observation can reflect both commands. Missing or invalid
+requests prevent the incomplete two-frame tuple from being stored.
 
 DROID starts its 100 ms deadline immediately before acquiring `s_t`. In the
 current DROID loop its sleep is:

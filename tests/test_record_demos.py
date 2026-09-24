@@ -17,6 +17,9 @@ import gymnasium as gym
 import numpy as np
 
 from experiments.demo.droid_env import DroidPolicyServerEnv, _PolicyRequest
+from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL
+from experiments.demo.two_frame_replay import TwoFrameReplay
+from test_droid_absolute_protocol import _v2_obs
 from test_droid_env import _Config, _protocol_obs
 
 
@@ -36,6 +39,58 @@ class _SuccessfulEpisode(gym.Wrapper):
 
 
 class RecordDemosTest(unittest.TestCase):
+    def test_v3_demo_pairs_hil_and_policy_with_second_following_frame(self):
+        class Config(_Config):
+            DROID_REPLAY_OBSERVATION_DELAY_STEPS = 2
+            discount = 0.99
+
+        env = DroidPolicyServerEnv(fake_env=True, config=Config())
+        self.addCleanup(env.close)
+        frames = [
+            _v2_obs(0, delta=[0.005, 0, 0, 0, 0, 0], valid=True),
+            _v2_obs(1, valid=False),
+            _v2_obs(2, valid=True),
+            _v2_obs(3, valid=False),
+        ]
+        for step, frame in enumerate(frames):
+            frame["observation/exterior_image_0_left"] = np.full((32, 32, 3), step + 1, np.uint8)
+            env._events.put(_PolicyRequest(1, "s", frame, queue.Queue(), time.perf_counter()))
+        path = Path(__file__).resolve().parents[1] / "examples/record_demos.py"
+        source = ast.parse(path.read_text())
+        source.body = [node for node in source.body
+                       if getattr(node, "name", "") in {"main", "_assert_images_valid"}]
+        namespace = dict(
+            np=np, os=os, copy=copy, pkl=pickle, datetime=datetime, tqdm=Mock(),
+            CONFIG_MAPPING={"demo": lambda: SimpleNamespace(get_environment=lambda **kwargs: _SuccessfulEpisode(env),
+                                                               DROID_REPLAY_OBSERVATION_DELAY_STEPS=2, discount=0.99)},
+            FLAGS=SimpleNamespace(exp_name="demo", use_classifier=True,
+                                  load_cache=False, successes_needed=1),
+            _save_cache=Mock(), _clear_cache=Mock(), TwoFrameReplay=TwoFrameReplay,
+            EEF_CONTROL_PROTOCOL=EEF_CONTROL_PROTOCOL,
+        )
+        exec(compile(source, str(path), "exec"), namespace)
+        previous_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                namespace["main"](None)
+                with next(Path("demo_data").glob("*.pkl")).open("rb") as stream:
+                    transitions = pickle.load(stream)
+            finally:
+                os.chdir(previous_cwd)
+        self.assertEqual(len(transitions), 2)
+        first, second = transitions
+        self.assertEqual(first["infos"]["replay_observation_delay_steps"], 2)
+        self.assertEqual((first["infos"]["action_step"], first["infos"]["replay_next_action_step"]), (0, 2))
+        self.assertEqual((second["infos"]["action_step"], second["infos"]["replay_next_action_step"]), (1, 3))
+        self.assertAlmostEqual(first["actions"][0], 0.5)
+        self.assertFalse(second["infos"]["hil_action_valid"])
+        self.assertEqual(first["masks"], 0.99)
+        self.assertEqual(second["masks"], 0)
+        self.assertEqual(second["rewards"], 0.99)
+        self.assertEqual(int(first["observations"]["images"]["exterior_0"][0, 0, 0]), 1)
+        self.assertEqual(int(first["next_observations"]["images"]["exterior_0"][0, 0, 0]), 3)
+
     def test_saved_demo_uses_same_step_hil_commands_without_gain(self):
         env = DroidPolicyServerEnv(fake_env=True, config=_Config())
         self.addCleanup(env.close)

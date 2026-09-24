@@ -42,6 +42,14 @@ class EnvConfig:
     # HIL-SERL paper-compatible policy/control target. DROID must be launched
     # with the same control_hz; the robot-side client owns the actual clock.
     CONTROL_HZ = 10.0
+    # Replay uses (obs_t, command_t, obs_(t+2)) for both HIL and policy.
+    # DROID still requests and executes a command on every observation.
+    DROID_REPLAY_OBSERVATION_DELAY_STEPS = 2
+    # Match the current DROID/NUC default. This controls downstream target
+    # clipping, not the physical scale of the HIL-SERL policy action box.
+    EEF_TARGET_LIMIT_MODE = os.environ.get(
+        "HIL_SERL_EEF_TARGET_LIMIT_MODE", "unbounded"
+    )
     # 达到该步数后 episode 以 failure 终止（等价旧 Franka 设置下的超时终止；
     # 150 步 + 起始帧即旧视频里的 151f）。由 DroidLocalHorizonWrapper 强制执行。
     MAX_EPISODE_LENGTH = 200
@@ -71,6 +79,7 @@ class EnvConfig:
 
 
 class TrainConfig(DefaultTrainingConfig):
+    DROID_REPLAY_OBSERVATION_DELAY_STEPS = EnvConfig.DROID_REPLAY_OBSERVATION_DELAY_STEPS
     image_keys = ["exterior_0", "exterior_1", "wrist"]
     classifier_keys = ["exterior_0", "exterior_1", "wrist"]
     proprio_keys = ["tcp_pose", "tcp_vel", "tcp_force", "tcp_torque", "gripper_pose"]

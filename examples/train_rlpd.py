@@ -57,9 +57,14 @@ from serl_launcher.utils.launcher import (
     make_trainer_config,
     make_wandb_logger,
 )
-from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
+from serl_launcher.data.data_store import (
+    ExplicitNextImageReplayBufferDataStore,
+    MemoryEfficientReplayBufferDataStore,
+)
 
 from experiments.mappings import CONFIG_MAPPING
+from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL
+from experiments.demo.two_frame_replay import TwoFrameReplay
 
 FLAGS = flags.FLAGS
 
@@ -180,6 +185,15 @@ def _prepare_transition_for_replay(
             penalty = 0.0
         transition["grasp_penalty"] = float(np.asarray(penalty))
     return transition
+
+
+def _require_two_frame_replay(transition, source):
+    info = transition.get("infos") or {}
+    if info.get("replay_observation_delay_steps") != 2:
+        raise ValueError(
+            f"{source}: DROID two-frame replay requires newly recorded "
+            "(obs_t, action_t, obs_(t+2)) data; old one-frame data cannot be mixed"
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -538,16 +552,28 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     intervention_count = 0      # episode 内干预次数
     intervention_steps = 0      # episode 内干预步数
 
-    # 新 DROID hil_action 和策略动作均为 obs_t 对应的命令标签，默认直接
-    # 保存 (obs_t, action_t, obs_t+1)。机器人运动未在一拍内完成不改变标签时序。
-    # v2 绝对目标协议已在 obs_t 阶段固定命令，禁止再次平移自主动作。
-    # 旧客户端的显式时序实验仍保留，但不得用于 v2 数据。
+    # 新 DROID hil_action 和策略动作均为 obs_t 对应的命令标签。
+    # 延后 next_observations，不把 action 错配到 obs_(t+1)。
+    # v3 绝对目标协议已在 obs_t 阶段固定命令，禁止再次平移自主动作。
+    # 旧客户端的显式时序实验仍保留，但不得用于 v3 数据。
     _align_delay = os.environ.get("HIL_ALIGN_ACTION_DELAY", "0") == "1"
-    if _align_delay and getattr(env.unwrapped, "eef_control_protocol", None) == "absolute_target_obs_delta_v2":
-        raise ValueError("HIL_ALIGN_ACTION_DELAY=1 is incompatible with absolute_target_obs_delta_v2")
+    if (
+        _align_delay
+        and getattr(env.unwrapped, "eef_control_protocol", None)
+        == "absolute_target_obs_normalized_action_v3"
+    ):
+        raise ValueError(
+            "HIL_ALIGN_ACTION_DELAY=1 is incompatible with "
+            "absolute_target_obs_normalized_action_v3"
+        )
     # 在途的上一条自主命令，等待与它真正造成的下一条转移配对；
     # 字段：action(EEF 执行动作) / grasp_penalty(该命令对应的夹爪惩罚)
     _pending_auto = None
+    _two_frame_replay = (
+        TwoFrameReplay(config.discount)
+        if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+        else None
+    )
     print_yellow(
         f"[ACTOR] 观测/动作时序对齐(HIL_ALIGN_ACTION_DELAY)={'开启' if _align_delay else '关闭'}"
     )
@@ -590,10 +616,17 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             tr["grasp_penalty"] = float(gp)
         # 所有有效 transition 进 online 缓冲；干预步额外拷贝到 干预/demo 缓冲。
         data_store.insert(tr)
-        transitions.append(copy.deepcopy(tr))
+        logged_tr = copy.deepcopy(tr)
+        if "replay_observation_delay_steps" in info_in:
+            logged_tr["infos"] = {
+                "replay_observation_delay_steps": info_in["replay_observation_delay_steps"],
+                "action_step": info_in.get("action_step"),
+                "replay_next_action_step": info_in.get("replay_next_action_step"),
+            }
+        transitions.append(logged_tr)
         if to_intvn:
             intvn_data_store.insert(tr)
-            demo_transitions.append(copy.deepcopy(tr))
+            demo_transitions.append(copy.deepcopy(logged_tr))
 
     # ─── 每步分段耗时统计（诊断一轮 200ms 到底花在哪里）───
     # 与 wrapper.py 的 [RATE] 日志互补：
@@ -672,10 +705,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 info.pop("right") #清除spacemouse的多余数据
 
             transition_valid = bool(info.get("transition_valid", True))
+            if _two_frame_replay is not None and info.get("eef_control_protocol") != EEF_CONTROL_PROTOCOL:
+                raise ValueError(
+                    "Two-frame replay requires the DROID v3 EEF control protocol"
+                )
 
             # DROID 环境用 obs_t.hil_action_valid 判断本步接管，并将
             # obs_t.hil_action 转成 EEF 系归一化动作；此处直接用于 replay。
-            # 此时已拿到 obs_t+1，只是在凑齐 transition；绝不再晚移标签。
+            # 此时已拿到 obs_t+1；两帧 replay 只延后 next_obs，不晚移标签。
             if transition_valid and "intervene_action" in info:
                 actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
                 if learned_single_gripper:
@@ -697,7 +734,23 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
             running_return += reward
             if transition_valid:
-                if _align_delay:
+                if _two_frame_replay is not None and info.get("eef_control_protocol") == EEF_CONTROL_PROTOCOL:
+                    completed = _two_frame_replay.push(dict(
+                        observations=obs, actions=np.asarray(actions).copy(),
+                        next_observations=next_obs, rewards=reward,
+                        masks=float(info.get("bootstrap_mask", 1.0 - done)),
+                        dones=bool(done or truncated or info.get("bootstrap_mask") == 0.0),
+                        infos=info.copy(),
+                    ))
+                    if completed is not None:
+                        _commit_transition(
+                            completed["observations"], completed["actions"],
+                            completed["next_observations"], completed["rewards"],
+                            completed["dones"], completed["infos"],
+                            to_intvn=bool(completed["infos"].get("hil_action_valid")),
+                            grasp_penalty_override=completed.get("grasp_penalty"),
+                        )
+                elif _align_delay:
                     # 语义感知的一拍动作平移：把观测到的一拍转移归因于造成它的
                     # 命令，使自主命令 a_t 的响应落在 o_{t+2}，即入库
                     # (o_{t+1}, a_t, o_{t+2})。
@@ -732,6 +785,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                         obs, actions, next_obs, reward, done, info,
                         to_intvn=already_intervened,
                     )
+            elif _two_frame_replay is not None:
+                _two_frame_replay.reset()
 
             action_stats = {}
             if action_log is not None:
@@ -800,6 +855,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     print_red("[Episode 结束] 请复位后重新按下并释放空格。")
                 obs, _ = env.reset()
                 _pending_auto = None  # 新 episode，丢弃跨界的在途自主命令
+                if _two_frame_replay is not None:
+                    _two_frame_replay.reset()
                 client.request("send-stats", {"control": {"actor_resetting": False}})
                 ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
                 _t_reset = time.time()
@@ -979,17 +1036,18 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
 
     # 【RLPD 核心】创建 50/50 采样迭代器：一半在线 + 一半示范
     # 50/50 sampling from RLPD, half from demo and half from online experience
+    delayed_replay = getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
     replay_iterator = replay_buffer.get_iterator(
         sample_args={
             "batch_size": config.batch_size // 2,  # 全部 batch 的一半来自在线交互
-            "pack_obs_and_next_obs": True,
+            "pack_obs_and_next_obs": not delayed_replay,
         },
         device=sharding.replicate(),
     )
     demo_iterator = demo_buffer.get_iterator(
         sample_args={
             "batch_size": config.batch_size // 2,  # 全部 batch 的一半来自示范数据
-            "pack_obs_and_next_obs": True,
+            "pack_obs_and_next_obs": not delayed_replay,
         },
         device=sharding.replicate(),
     )
@@ -1301,8 +1359,13 @@ def main(_):
         print_yellow(f"Loaded previous checkpoint at step {ckpt_number}.")
 
     def create_replay_buffer_and_wandb_logger():
-        """创建内存高效在线缓冲区和 WandB 日志记录器。"""
-        replay_buffer = MemoryEfficientReplayBufferDataStore(
+        """Create image replay with an exact next frame for delayed DROID data."""
+        buffer_type = (
+            ExplicitNextImageReplayBufferDataStore
+            if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+            else MemoryEfficientReplayBufferDataStore
+        )
+        replay_buffer = buffer_type(
             env.observation_space,
             env.action_space,
             capacity=config.replay_buffer_capacity,
@@ -1322,7 +1385,12 @@ def main(_):
         # 【学习器模式】创建在线缓冲区和人类干预缓冲区
         replay_buffer, wandb_logger = create_replay_buffer_and_wandb_logger()
         # 【人类干预缓冲区】存储人类示范和干预 transition
-        demo_buffer = MemoryEfficientReplayBufferDataStore(
+        buffer_type = (
+            ExplicitNextImageReplayBufferDataStore
+            if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+            else MemoryEfficientReplayBufferDataStore
+        )
+        demo_buffer = buffer_type(
             env.observation_space,
             env.action_space,
             capacity=config.replay_buffer_capacity,
@@ -1345,6 +1413,8 @@ def main(_):
             with open(path, "rb") as f:
                 transitions = pkl.load(f)
                 for transition in transitions:
+                    if buffer_type is ExplicitNextImageReplayBufferDataStore:
+                        _require_two_frame_replay(transition, path)
                     transition = _prepare_transition_for_replay(
                         transition,
                         setup_mode=config.setup_mode,
@@ -1366,6 +1436,8 @@ def main(_):
                 with open(file, "rb") as f:
                     transitions = pkl.load(f)
                     for transition in transitions:
+                        if buffer_type is ExplicitNextImageReplayBufferDataStore:
+                            _require_two_frame_replay(transition, file)
                         transition = _prepare_transition_for_replay(
                             transition,
                             setup_mode=config.setup_mode,
@@ -1387,6 +1459,8 @@ def main(_):
                 with open(file, "rb") as f:
                     transitions = pkl.load(f)
                     for transition in transitions:
+                        if buffer_type is ExplicitNextImageReplayBufferDataStore:
+                            _require_two_frame_replay(transition, file)
                         transition = _prepare_transition_for_replay(
                             transition,
                             setup_mode=config.setup_mode,

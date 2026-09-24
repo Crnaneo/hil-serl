@@ -20,6 +20,8 @@ from experiments.demo.droid_env import (
 )
 from test_droid_env import _Config, _protocol_obs
 
+DROID_ACTION_SCALE = np.array([0.075] * 3 + [0.15] * 3, dtype=np.float64)
+
 
 def _v2_obs(step=0, *, session="s", pose=None, delta=None, valid=True,
             gripper=0.4, gripper_target=None, execute=True, gripper_enabled=True):
@@ -29,7 +31,11 @@ def _v2_obs(step=0, *, session="s", pose=None, delta=None, valid=True,
         pose[:3] + delta[:3],
         (Rotation.from_rotvec(delta[3:]) * Rotation.from_euler("xyz", pose[3:])).as_euler("xyz"),
     ])
-    obs = _protocol_obs(session, pose, gripper, 0, hil_action=delta, hil_action_valid=valid)
+    obs = _protocol_obs(
+        session, pose, gripper, 0,
+        hil_action=delta / DROID_ACTION_SCALE,
+        hil_action_valid=valid,
+    )
     obs.update({
         "eef_control_protocol": EEF_CONTROL_PROTOCOL,
         "observation/action_step": np.array([step], dtype=np.int64),
@@ -116,6 +122,8 @@ class DroidAbsoluteProtocolTest(unittest.TestCase):
         env = DroidPolicyServerEnv(fake_env=True, config=_Config())
         metadata = unpack_message(pack_message(env._server_metadata()))
         self.assertEqual(metadata["eef_control_protocol"], EEF_CONTROL_PROTOCOL)
+        self.assertEqual(metadata["eef_target_limit_mode"], "unbounded")
+        self.assertEqual(metadata["replay_observation_delay_steps"], 1)
         np.testing.assert_array_equal(metadata["policy_eef_delta_scale"], [0.01] * 3 + [0.06] * 3)
         self.assertEqual(metadata["hil_gripper_action_space"], "discrete_open_close_hold")
         self.assertEqual(metadata["hil_gripper_deadband"], 0.01)

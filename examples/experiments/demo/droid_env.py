@@ -32,7 +32,7 @@ from scipy.spatial.transform import Rotation
 from serl_launcher.utils.gripper_utils import discretize_gripper_command
 
 
-EEF_CONTROL_PROTOCOL = "absolute_target_obs_delta_v2"
+EEF_CONTROL_PROTOCOL = "absolute_target_obs_normalized_action_v3"
 
 
 def _pack_array(value):
@@ -108,6 +108,9 @@ class DroidPolicyServerEnv(gym.Env):
         self.camera_mapping = dict(config.CAMERA_MAPPING)
         self.max_episode_length = int(getattr(config, "MAX_EPISODE_LENGTH", 0))
         self.hz = float(getattr(config, "CONTROL_HZ", 10.0))
+        self.eef_target_limit_mode = getattr(config, "EEF_TARGET_LIMIT_MODE", "unbounded")
+        if self.eef_target_limit_mode not in ("bounded", "unbounded"):
+            raise ValueError("EEF_TARGET_LIMIT_MODE must be bounded or unbounded")
 
         # HIL-SERL actions are normalized EEF-frame deltas. Keep that policy
         # contract independent from DROID's larger base-frame IK limits.
@@ -253,6 +256,10 @@ class DroidPolicyServerEnv(gym.Env):
             "policy_action_frame": "eef",
             "wire_action_frame": "base",
             "eef_control_protocol": EEF_CONTROL_PROTOCOL,
+            "eef_target_limit_mode": self.eef_target_limit_mode,
+            "replay_observation_delay_steps": int(
+                getattr(self.config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1)
+            ),
             "policy_eef_delta_scale": self.action_scale.tolist(),
             "hil_gripper_action_space": "discrete_open_close_hold",
             "hil_gripper_deadband": self.gripper_motion_deadband,
@@ -530,7 +537,7 @@ class DroidPolicyServerEnv(gym.Env):
         return delta.copy(), bool(valid[0])
 
     def _absolute_intervention_action(self, protocol_obs, hil_action):
-        """Invert the command at obs_t; never substitute NUC error or realized motion."""
+        """Decode the normalized obs_t command; never use realized motion."""
         pose = self._eef_reference_pose(protocol_obs)
         target = self._require_vector(
             protocol_obs,
@@ -542,22 +549,25 @@ class DroidPolicyServerEnv(gym.Env):
         expected_delta = np.concatenate([
             target[:3] - pose[:3], (target_rotation * rotation.inv()).as_rotvec(),
         ])
-        delta = np.asarray(hil_action, dtype=np.float64)
+        normalized_base = np.asarray(hil_action, dtype=np.float64)
+        expected_normalized_base = expected_delta / self.droid_action_scale
         # Wire poses/labels are float32. Permit serialization roundoff, not a
         # change of goal or a second amplitude clip after the robot was commanded.
-        if not np.allclose(delta, expected_delta, atol=2e-6, rtol=1e-5):
+        if not np.allclose(
+            normalized_base, expected_normalized_base, atol=2e-6, rtol=1e-5
+        ):
             raise ValueError("DROID hil_action does not match the fixed target relative to obs_t")
+        if any(np.linalg.norm(group) > 1.0 + 2e-5 for group in (
+            normalized_base[:3], normalized_base[3:]
+        )):
+            raise ValueError("DROID HIL target exceeds the advertised DROID group-norm range")
+        delta = normalized_base * self.droid_action_scale
         eef_delta = np.concatenate([
             rotation.inv().apply(delta[:3]), rotation.inv().apply(delta[3:]),
         ])
         normalized = eef_delta / self.action_scale
         if np.any(np.abs(normalized) > 1.0 + 2e-5):
             raise ValueError("DROID HIL target exceeds the advertised policy EEF action range")
-        normalized_base = delta / self.droid_action_scale
-        if any(np.linalg.norm(group) > 1.0 + 2e-5 for group in (
-            normalized_base[:3], normalized_base[3:]
-        )):
-            raise ValueError("DROID HIL target exceeds the advertised DROID group-norm range")
 
         previous_gripper = float(self._require_vector(
             protocol_obs, ("observation/gripper_position", "state.gripper_position"), 1
@@ -783,7 +793,7 @@ class DroidPolicyServerEnv(gym.Env):
         if protocol is not None:
             self._command_flag(current_protocol_obs, "gripper_action_enabled")
         hil_action, hil_action_valid = self._hil_action_label(current_protocol_obs)
-        # Validate v2 targets before replying. This result depends only on the
+        # Validate v3 targets before replying. This result depends only on the
         # current request and stays fixed even if obs_t+1 contains another label.
         intervene_action = None
         if protocol is not None and hil_action_valid:
