@@ -216,6 +216,45 @@ class PolicyTrainingTest(unittest.TestCase):
             self.assertEqual([row["episode"] for row in rows], [0, 1])
             self.assertTrue(all(row["done"] for row in rows))
 
+    def test_rtc_actor_eval_callback_samples_the_request_observation(self):
+        path = Path(__file__).resolve().parents[1] / "examples/train_rlpd.py"
+        source = ast.parse(path.read_text())
+        source.body = [node for node in source.body if getattr(node, "name", "") in
+                       {"actor", "_discretize_single_gripper_action"}]
+        agent, batch = agent_and_batch()
+        obs = {k: v[0] for k, v in batch["observations"].items()}
+        request_obs = {**obs, "state": obs["state"] * 2}
+        sampled = []
+        class Env:
+            rtc_enabled = True
+            @property
+            def unwrapped(self):
+                return self
+            def set_policy(self, callback):
+                self.callback = callback
+            def reset(self):
+                return obs, {}
+            def step(self, action):
+                np.testing.assert_array_equal(action, np.zeros(7))
+                result, version = self.callback(request_obs)
+                sampled.append(np.asarray(result))
+                self.version = version
+                return obs, 1., False, True, {"succeed": True, "executed_policy_action": result}
+        env = Env()
+        from serl_launcher.utils.gripper_utils import discretize_gripper_command
+        namespace = dict(
+            config=SimpleNamespace(setup_mode="single-arm-learned-gripper", gripper_action_deadband=0.),
+            FLAGS=SimpleNamespace(action_diagnostics=False, eval_checkpoint_step=9, eval_n_trajs=1, checkpoint_path="unused"),
+            checkpoints=SimpleNamespace(restore_checkpoint=lambda *a, **k: agent.state),
+            sample_policy_actions=sample_policy_actions, discretize_gripper_command=discretize_gripper_command,
+            jax=jax, np=np, os=os, time=time, print_yellow=lambda *a: None,
+        )
+        exec(compile(source, str(path), "exec"), namespace)
+        namespace["actor"](agent, None, None, env, jax.random.PRNGKey(10))
+        _, key = jax.random.split(jax.random.PRNGKey(10))
+        np.testing.assert_array_equal(sampled[0], np.asarray(agent.sample_actions(request_obs, seed=key, argmax=False)))
+        self.assertEqual(env.version, "checkpoint:9")
+
 
 if __name__ == "__main__":
     unittest.main()

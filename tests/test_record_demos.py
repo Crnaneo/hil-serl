@@ -39,6 +39,62 @@ class _SuccessfulEpisode(gym.Wrapper):
 
 
 class RecordDemosTest(unittest.TestCase):
+    def test_rtc_demo_saves_execution_pre_observation_and_actual_human_command(self):
+        self._rtc_successful_demo(False)
+
+    def test_rtc_space_on_heartbeat_terminates_last_real_sample(self):
+        self._rtc_successful_demo(True)
+
+    def _rtc_successful_demo(self, terminal_on_heartbeat):
+        from experiments.demo.droid_rtc_env import DroidRTCServerEnv, require_rtc_replay
+        from test_droid_rtc_env import RTCConfig, request, transition
+
+        base = DroidRTCServerEnv(fake_env=True, config=RTCConfig())
+        self.addCleanup(base.close)
+        base._infer(request())
+        class SuccessfulRTC(gym.Wrapper):
+            calls = 0
+
+            def step(self, action):
+                self.calls += 1
+                if self.calls == 1:
+                    base._feedback(transition(before_pose=[.03, 0, 0, 0, 0, 0],
+                                              target=[.05, 0, 0, 0, 0, 0, 1]))
+                obs, _, _, _, info = self.env.step(action)
+                if terminal_on_heartbeat and self.calls == 1:
+                    return obs, 0, False, False, info
+                info.update(succeed=True, reward=1)
+                return obs, 1, True, False, info
+
+        path = Path(__file__).resolve().parents[1] / "examples/record_demos.py"
+        source = ast.parse(path.read_text())
+        source.body = [node for node in source.body if getattr(node, "name", "") in {"main", "_assert_images_valid"}]
+        config = SimpleNamespace(get_environment=lambda **kwargs: SuccessfulRTC(base),
+                                 DROID_RTC_ENABLED=True, DROID_REPLAY_OBSERVATION_DELAY_STEPS=0)
+        namespace = dict(np=np, os=os, copy=copy, pkl=pickle, datetime=datetime, tqdm=Mock(),
+                         CONFIG_MAPPING={"demo": lambda: config}, require_rtc_replay=require_rtc_replay,
+                         FLAGS=SimpleNamespace(exp_name="demo", use_classifier=False, load_cache=False, successes_needed=1),
+                         _save_cache=Mock(), _clear_cache=Mock())
+        exec(compile(source, str(path), "exec"), namespace)
+        previous_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                namespace["main"](None)
+                with next(Path("demo_data").glob("*.pkl")).open("rb") as stream:
+                    saved = pickle.load(stream)
+            finally:
+                os.chdir(previous_cwd)
+        self.assertEqual(len(saved), 1)
+        self.assertAlmostEqual(float(saved[0]["observations"]["state"]["tcp_pose"][0]), .03)
+        np.testing.assert_allclose(saved[0]["actions"], [.1, 0, 0, 0, 0, 0, -1], atol=1e-7)
+        self.assertEqual(saved[0]["rewards"], 1)
+        self.assertTrue(saved[0]["dones"])
+        self.assertEqual(saved[0]["masks"], 0)
+        if terminal_on_heartbeat:
+            self.assertTrue(saved[0]["infos"]["terminal_signal_on_heartbeat"])
+        require_rtc_replay(saved[0], "recorded RTC demo", base.action_scale)
+
     def test_v3_demo_pairs_hil_and_policy_with_second_following_frame(self):
         class Config(_Config):
             DROID_REPLAY_OBSERVATION_DELAY_STEPS = 2

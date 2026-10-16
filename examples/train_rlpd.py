@@ -45,6 +45,7 @@ from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualAr
 from serl_launcher.utils.timer_utils import Timer
 from serl_launcher.utils.train_utils import concat_batches
 from serl_launcher.utils.gripper_utils import discretize_gripper_command
+from experiments.demo.droid_rtc_env import require_rtc_replay
 from serl_launcher.utils.policy_diagnostics import ActionDiagnostics, sample_policy_actions
 
 from agentlace.trainer import TrainerServer, TrainerClient
@@ -63,7 +64,7 @@ from serl_launcher.data.data_store import (
 )
 
 from experiments.mappings import CONFIG_MAPPING
-from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL
+from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL, require_replay_action_scale
 from experiments.demo.two_frame_replay import TwoFrameReplay
 
 FLAGS = flags.FLAGS
@@ -187,13 +188,22 @@ def _prepare_transition_for_replay(
     return transition
 
 
-def _require_two_frame_replay(transition, source):
+def _require_two_frame_replay(transition, source, action_scale=None):
     info = transition.get("infos") or {}
     if info.get("replay_observation_delay_steps") != 2:
         raise ValueError(
             f"{source}: DROID two-frame replay requires newly recorded "
             "(obs_t, action_t, obs_(t+2)) data; old one-frame data cannot be mixed"
         )
+    if action_scale is not None:
+        require_replay_action_scale(transition, action_scale, source)
+
+
+def _require_configured_replay(transition, source, action_scale):
+    if getattr(config, "DROID_RTC_ENABLED", False):
+        require_rtc_replay(transition, source)
+    elif getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2:
+        _require_two_frame_replay(transition, source, action_scale)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -382,6 +392,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     """
     learned_single_gripper = config.setup_mode == "single-arm-learned-gripper"
     gripper_deadband = getattr(config, "gripper_action_deadband", 0.5)
+    rtc = bool(getattr(getattr(env, "unwrapped", env), "rtc_enabled", False))
 
     action_log = ActionDiagnostics(FLAGS.action_diagnostics_dir) if FLAGS.action_diagnostics else None
     if action_log is not None and action_log.file is not None:
@@ -399,16 +410,27 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         )
         agent = agent.replace(state=ckpt)
 
+        if rtc:
+            rtc_rng = [sampling_rng]
+            def rtc_eval_policy(policy_obs):
+                rtc_rng[0], key = jax.random.split(rtc_rng[0])
+                actions, _ = sample_policy_actions(agent, policy_obs, seed=key, deterministic=False, diagnostics=False)
+                return actions, f"checkpoint:{FLAGS.eval_checkpoint_step}"
+            env.unwrapped.set_policy(rtc_eval_policy)
+
         for episode in range(FLAGS.eval_n_trajs):
             obs, _ = env.reset()
             done = False
             start_time = time.time()
             while not done:
-                sampling_rng, key = jax.random.split(sampling_rng)
-                actions, distribution = sample_policy_actions(
-                    agent, obs, seed=key, deterministic=False,
-                    diagnostics=action_log is not None,
-                )
+                if rtc:
+                    actions, distribution = np.zeros(7, dtype=np.float32), None
+                else:
+                    sampling_rng, key = jax.random.split(sampling_rng)
+                    actions, distribution = sample_policy_actions(
+                        agent, obs, seed=key, deterministic=False,
+                        diagnostics=action_log is not None,
+                    )
                 sampled_action = actions.copy()
                 if learned_single_gripper:
                     actions = _discretize_single_gripper_action(
@@ -420,13 +442,15 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 done = bool(done or truncated)
                 if action_log is not None:
                     action_log.write(
-                        step=action_log_step, policy_version={"checkpoint": FLAGS.eval_checkpoint_step},
-                        distribution=distribution, sampled_action=sampled_action,
-                        submitted_action=submitted_action,
+                        step=action_log_step, policy_version=(info.get("policy_version") if rtc
+                                                            else {"checkpoint": FLAGS.eval_checkpoint_step}),
+                        distribution=distribution, sampled_action=None if rtc else sampled_action,
+                        submitted_action=None if rtc else submitted_action,
                         executed_action=info.get("intervene_action", info.get("executed_policy_action", actions)),
                         wire_action=info.get("policy_wire_action"),
                         intervened="intervene_action" in info,
-                        valid=bool(info.get("transition_valid", True)), done=done, source="eval",
+                        valid=bool(info.get("transition_valid", True)), done=done,
+                        source="rtc_feedback" if rtc else "eval",
                     )
                 action_log_step += 1
                 obs = next_obs
@@ -518,6 +542,22 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             print_yellow(f"[actor recv] 已收到第 {_recv_count[0]} 次策略更新")
 
     client.recv_network_callback(update_params)#策略更新回调
+
+    _rtc_actor_step = [start_step]
+    if rtc:
+        rtc_rng = [sampling_rng]
+        def rtc_policy(policy_obs):
+            inference_agent, version = _policy_snapshot[0]
+            if _rtc_actor_step[0] < config.random_steps:
+                actions = env.action_space.sample()
+            else:
+                rtc_rng[0], key = jax.random.split(rtc_rng[0])
+                actions, _ = sample_policy_actions(inference_agent, policy_obs, seed=key,
+                                                  deterministic=False, diagnostics=False)
+            if learned_single_gripper:
+                actions = _discretize_single_gripper_action(actions, deadband=gripper_deadband)
+            return actions, version
+        env.unwrapped.set_policy(rtc_policy)
 
     transitions = []       # 待保存的在线 transition 列表
     demo_transitions = []  # 待保存的人类干预 transition 列表
@@ -617,11 +657,16 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         # 所有有效 transition 进 online 缓冲；干预步额外拷贝到 干预/demo 缓冲。
         data_store.insert(tr)
         logged_tr = copy.deepcopy(tr)
-        if "replay_observation_delay_steps" in info_in:
+        if info_in.get("replay_schema"):
+            logged_tr["infos"] = {key: copy.deepcopy(value) for key, value in info_in.items()
+                                  if key != "replay_observations"}
+        elif "replay_observation_delay_steps" in info_in:
             logged_tr["infos"] = {
                 "replay_observation_delay_steps": info_in["replay_observation_delay_steps"],
                 "action_step": info_in.get("action_step"),
                 "replay_next_action_step": info_in.get("replay_next_action_step"),
+                "policy_eef_delta_scale": info_in.get("policy_eef_delta_scale"),
+                "droid_eef_delta_scale": info_in.get("droid_eef_delta_scale"),
             }
         transitions.append(logged_tr)
         if to_intvn:
@@ -666,6 +711,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
     pbar = tqdm.tqdm(range(start_step, config.max_steps), dynamic_ncols=True)
     for step in pbar:
+        _rtc_actor_step[0] = step
         timer.tick("total")
         _t0 = time.time()
         inference_agent, policy_version = _policy_snapshot[0]
@@ -673,7 +719,9 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         action_source = "random" if step < config.random_steps else "policy"
 
         with timer.context("sample_actions"):
-            if step < config.random_steps:
+            if rtc:
+                actions = np.zeros(7, dtype=np.float32)
+            elif step < config.random_steps:
                 # 在随机探索阶段，地扩入随机动作
                 actions = env.action_space.sample()#最开始保证随机的均匀性 能随机探索（但实际执行的时候有演示数据 会跳过这里）
             else:
@@ -705,6 +753,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 info.pop("right") #清除spacemouse的多余数据
 
             transition_valid = bool(info.get("transition_valid", True))
+            replay_obs = info.pop("replay_observations", obs)
             if _two_frame_replay is not None and info.get("eef_control_protocol") != EEF_CONTROL_PROTOCOL:
                 raise ValueError(
                     "Two-frame replay requires the DROID v3 EEF control protocol"
@@ -782,7 +831,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 else:
                     # 默认同帧命令标签路径。
                     _commit_transition(
-                        obs, actions, next_obs, reward, done, info,
+                        replay_obs, actions, next_obs, reward, bool(done or truncated), info,
                         to_intvn=already_intervened,
                     )
             elif _two_frame_replay is not None:
@@ -791,12 +840,12 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             action_stats = {}
             if action_log is not None:
                 action_stats = action_log.write(
-                    step=step, policy_version={"receive_id": policy_version},
-                    distribution=distribution, sampled_action=sampled_action,
-                    submitted_action=submitted_action, executed_action=actions,
+                    step=step, policy_version=(info.get("policy_version") if rtc else {"receive_id": policy_version}),
+                    distribution=distribution, sampled_action=None if rtc else sampled_action,
+                    submitted_action=None if rtc else submitted_action, executed_action=actions,
                     wire_action=info.get("policy_wire_action"),
                     intervened=already_intervened, valid=transition_valid,
-                    done=bool(done or truncated), source=action_source,
+                    done=bool(done or truncated), source="rtc_feedback" if rtc else action_source,
                 )
             _t_buf = time.time()
             obs = next_obs
@@ -805,7 +854,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             # HIL-SERL scale 后是 EEF 系物理增量。
             _state_vec = np.asarray(next_obs["state"]).reshape(-1)
             _wire_action = np.asarray(actions, dtype=np.float64).copy()
-            _wire_action[:6] *= _act_scale[:6]
+            _step_scale = np.asarray(info.get("execution_action_scale", _act_scale), dtype=np.float64)
+            _wire_action[:6] *= _step_scale[:6]
             _wire_action[6] = discretize_gripper_command(_wire_action[6])
             ep_video.add(
                 next_obs,
@@ -1036,7 +1086,8 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
 
     # 【RLPD 核心】创建 50/50 采样迭代器：一半在线 + 一半示范
     # 50/50 sampling from RLPD, half from demo and half from online experience
-    delayed_replay = getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+    delayed_replay = (getattr(config, "EXPLICIT_NEXT_OBSERVATIONS", False)
+                      or getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2)
     replay_iterator = replay_buffer.get_iterator(
         sample_args={
             "batch_size": config.batch_size // 2,  # 全部 batch 的一半来自在线交互
@@ -1362,7 +1413,8 @@ def main(_):
         """Create image replay with an exact next frame for delayed DROID data."""
         buffer_type = (
             ExplicitNextImageReplayBufferDataStore
-            if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+            if (getattr(config, "EXPLICIT_NEXT_OBSERVATIONS", False)
+                or getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2)
             else MemoryEfficientReplayBufferDataStore
         )
         replay_buffer = buffer_type(
@@ -1387,7 +1439,8 @@ def main(_):
         # 【人类干预缓冲区】存储人类示范和干预 transition
         buffer_type = (
             ExplicitNextImageReplayBufferDataStore
-            if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
+            if (getattr(config, "EXPLICIT_NEXT_OBSERVATIONS", False)
+                or getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2)
             else MemoryEfficientReplayBufferDataStore
         )
         demo_buffer = buffer_type(
@@ -1414,7 +1467,7 @@ def main(_):
                 transitions = pkl.load(f)
                 for transition in transitions:
                     if buffer_type is ExplicitNextImageReplayBufferDataStore:
-                        _require_two_frame_replay(transition, path)
+                        _require_configured_replay(transition, path, env.unwrapped.action_scale)
                     transition = _prepare_transition_for_replay(
                         transition,
                         setup_mode=config.setup_mode,
@@ -1437,7 +1490,7 @@ def main(_):
                     transitions = pkl.load(f)
                     for transition in transitions:
                         if buffer_type is ExplicitNextImageReplayBufferDataStore:
-                            _require_two_frame_replay(transition, file)
+                            _require_configured_replay(transition, file, env.unwrapped.action_scale)
                         transition = _prepare_transition_for_replay(
                             transition,
                             setup_mode=config.setup_mode,
@@ -1460,7 +1513,7 @@ def main(_):
                     transitions = pkl.load(f)
                     for transition in transitions:
                         if buffer_type is ExplicitNextImageReplayBufferDataStore:
-                            _require_two_frame_replay(transition, file)
+                            _require_configured_replay(transition, file, env.unwrapped.action_scale)
                         transition = _prepare_transition_for_replay(
                             transition,
                             setup_mode=config.setup_mode,

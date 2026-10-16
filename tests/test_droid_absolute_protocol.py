@@ -122,7 +122,7 @@ class DroidAbsoluteProtocolTest(unittest.TestCase):
         env = DroidPolicyServerEnv(fake_env=True, config=_Config())
         metadata = unpack_message(pack_message(env._server_metadata()))
         self.assertEqual(metadata["eef_control_protocol"], EEF_CONTROL_PROTOCOL)
-        self.assertEqual(metadata["eef_target_limit_mode"], "unbounded")
+        self.assertEqual(metadata["eef_target_limit_mode"], "bounded")
         self.assertEqual(metadata["replay_observation_delay_steps"], 1)
         np.testing.assert_array_equal(metadata["policy_eef_delta_scale"], [0.01] * 3 + [0.06] * 3)
         self.assertEqual(metadata["hil_gripper_action_space"], "discrete_open_close_hold")

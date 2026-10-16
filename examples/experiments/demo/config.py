@@ -1,4 +1,5 @@
 import os
+import json
 import jax
 import jax.numpy as jnp
 
@@ -14,13 +15,13 @@ from experiments.demo.droid_env import (
     DroidRewardClassifierWrapper,
 )
 from experiments.demo.keyboard_signals import KeyboardSignalWrapper
+from experiments.demo.droid_rtc_env import DroidRTCServerEnv
 
 
 class EnvConfig:
     """DROID-driven Cartesian policy server configuration."""
 
-    # DROID connects here, receives metadata, and then repeatedly sends a
-    # msgpack_numpy observation while blocking for one policy action.
+    # Current DROID uses independent RTC inference and executed-event sockets.
     POLICY_SERVER_URL = os.environ.get(
         "HIL_SERL_POLICY_SERVER_URL", "ws://0.0.0.0:8000"
     )
@@ -35,36 +36,41 @@ class EnvConfig:
         "wrist": "observation/wrist_image_left",
     }
 
-    # DROID owns the strict send-observation / wait-action / execute / sleep
-    # cadence. A connection or session boundary terminates an episode, and the
-    # local horizon below is the timeout backstop for episodes that never
-    # trigger the classifier, Space, or Shift.
+    # DROID owns RTC acquisition, inference scheduling and execution slots.
+    # The local horizon counts accepted execution transitions as a backstop
+    # for episodes without a classifier, Space or Shift terminal signal.
     # HIL-SERL paper-compatible policy/control target. DROID must be launched
     # with the same control_hz; the robot-side client owns the actual clock.
     CONTROL_HZ = 10.0
-    # Replay uses (obs_t, command_t, obs_(t+2)) for both HIL and policy.
-    # DROID still requests and executes a command on every observation.
-    DROID_REPLAY_OBSERVATION_DELAY_STEPS = 2
-    # Match the current DROID/NUC default. This controls downstream target
+    RTC_ENABLED = os.environ.get("HIL_SERL_DROID_RTC", "1") == "1"
+    # RTC already provides the actual pre/post-command observations. Do not
+    # apply the old consecutive-request two-frame pairing a second time.
+    DROID_REPLAY_OBSERVATION_DELAY_STEPS = 0 if RTC_ENABLED else 2
+    RTC_CAMERA_MAPPING = json.loads(os.environ.get("HIL_SERL_RTC_CAMERA_MAPPING", json.dumps({
+        "exterior_0": "37322041_left", "exterior_1": "37818728_left", "wrist": "19006932_left",
+    })))
+    # Match the current native Cartesian impedance backend. This controls target
     # clipping, not the physical scale of the HIL-SERL policy action box.
     EEF_TARGET_LIMIT_MODE = os.environ.get(
-        "HIL_SERL_EEF_TARGET_LIMIT_MODE", "unbounded"
+        "HIL_SERL_EEF_TARGET_LIMIT_MODE", "bounded"
     )
     # 达到该步数后 episode 以 failure 终止（等价旧 Franka 设置下的超时终止；
     # 150 步 + 起始帧即旧视频里的 151f）。由 DroidLocalHorizonWrapper 强制执行。
     MAX_EPISODE_LENGTH = 200
 
-    # HIL-SERL's normalized EEF-frame action scale. These conservative values
-    # match the original RAM-insertion setup and stay below DROID saturation.
-    HIL_SERL_TRANSLATION_DELTA_SCALE = 0.01  # metres per policy step
-    HIL_SERL_ROTATION_DELTA_SCALE = 0.06     # radians per policy step
+    # Compatibility metadata / legacy adapter defaults only. RTC takes its
+    # actual physical scale from DROID initialization and per-message fields.
+    # Policy, wire and replay actions stay normalized in [-1,1].
+    ACTION_SCALE = 0.2
+    HIL_SERL_TRANSLATION_DELTA_SCALE = ACTION_SCALE
+    HIL_SERL_ROTATION_DELTA_SCALE = ACTION_SCALE
+    DROID_TRANSLATION_DELTA_SCALE = ACTION_SCALE
+    DROID_ROTATION_DELTA_SCALE = ACTION_SCALE
 
-    # RobotIKSolver constraints in droid-infra. The adapter divides physical
-    # base-frame deltas by these values before sending normalized DROID actions.
-    # DROID's IK uses these fixed conversion quanta (nominal internal rate
-    # 15 Hz => 1.125 m/s and 2.25 rad/s at full normalized command).
-    DROID_TRANSLATION_DELTA_SCALE = 0.075  # metres at |DROID action|=1
-    DROID_ROTATION_DELTA_SCALE = 0.15      # radians at |DROID action|=1
+    # Mirror droid-infra/config/fr3/cartesian_impedance.json so replay labels
+    # describe the final workspace-clipped target, including near boundaries.
+    DROID_WORKSPACE_MIN = (-1.0, -1.0, -0.1)
+    DROID_WORKSPACE_MAX = (1.0, 1.0, 1.5)
 
     # Express pose relative to the first observation in each DROID session,
     # as in HIL-SERL's ego-centric proprioceptive representation.
@@ -79,11 +85,13 @@ class EnvConfig:
 
 
 class TrainConfig(DefaultTrainingConfig):
+    DROID_RTC_ENABLED = EnvConfig.RTC_ENABLED
+    EXPLICIT_NEXT_OBSERVATIONS = True
     DROID_REPLAY_OBSERVATION_DELAY_STEPS = EnvConfig.DROID_REPLAY_OBSERVATION_DELAY_STEPS
     image_keys = ["exterior_0", "exterior_1", "wrist"]
     classifier_keys = ["exterior_0", "exterior_1", "wrist"]
     proprio_keys = ["tcp_pose", "tcp_vel", "tcp_force", "tcp_torque", "gripper_pose"]
-    # state dim: pose 6 + zero-reserved twist 6 + force 3 + torque 3 + gripper 1 = 19
+    # state dim: pose 6 + measured twist 6 + force 3 + torque 3 + gripper 1 = 19
 
     buffer_period = 200        # 落盘频率（调小以减少崩溃/重启时的数据丢失）
     checkpoint_period = 1000   # 检查点存储频率：到点只挂起，实际落盘推迟到下一次人工复位窗口
@@ -105,9 +113,10 @@ class TrainConfig(DefaultTrainingConfig):
         classifier=False,
         data_collection=False,
     ):
-        # DROID owns the robot and cameras. This process is only the passive
-        # policy server and Gym transition assembler.
-        env = DroidPolicyServerEnv(
+        # DROID owns robot/camera IO; the RTC adapter serves inference and
+        # independently assembles Gym transitions from execution feedback.
+        env_type = DroidRTCServerEnv if self.DROID_RTC_ENABLED else DroidPolicyServerEnv
+        env = env_type(
             fake_env=fake_env,
             save_video=save_video,
             config=EnvConfig(),
@@ -128,10 +137,17 @@ class TrainConfig(DefaultTrainingConfig):
 
         # 观测重组: state dict → flat vector, images提升到顶层
         env = SERLObsWrapper(env, proprio_keys=self.proprio_keys)
+        obs_formatter = env.observation
 
         # 时间维度堆叠 (obs_horizon=1)：给每个观测加 frame-stack 维度 (H,W,C)->(1,H,W,C)
         # MemoryEfficientReplayBuffer 依赖该维度识别帧堆叠数，缺失会导致采样 transpose 维度错乱
         env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
+        if self.DROID_RTC_ENABLED:
+            # Pure transform shared by independent inference and replay pre-obs;
+            # do not mutate ChunkingWrapper's live observation-history deque.
+            env.unwrapped.format_observation = lambda obs: {
+                key: value[None] for key, value in obs_formatter(obs).items()
+            }
 
         # 视觉奖励分类器
         if classifier:

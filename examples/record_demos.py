@@ -7,8 +7,9 @@ import datetime
 from absl import app, flags
 
 from experiments.mappings import CONFIG_MAPPING
-from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL
+from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL, require_replay_action_scale
 from experiments.demo.two_frame_replay import TwoFrameReplay
+from experiments.demo.droid_rtc_env import require_rtc_replay
 
 #人类数据的录制（训练机器人要用的，录制成功轨迹）
 
@@ -103,6 +104,7 @@ def main(_):
     pbar = tqdm(total=success_needed, initial=success_count)
     trajectory = []
     returns = 0
+    empty_heartbeats = 0
     two_frame_replay = (
         TwoFrameReplay(config.discount)
         if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
@@ -112,6 +114,10 @@ def main(_):
         for transition in transitions:
             if (transition.get("infos") or {}).get("replay_observation_delay_steps") != 2:
                 raise ValueError("Existing demo cache contains one-frame data; start without --load_cache")
+            require_replay_action_scale(transition, env.unwrapped.action_scale, "demo cache")
+    if getattr(config, "DROID_RTC_ENABLED", False):
+        for transition in transitions:
+            require_rtc_replay(transition, "demo cache")
     
     while success_count < success_needed:
         actions = np.zeros(env.action_space.sample().shape) 
@@ -120,6 +126,7 @@ def main(_):
         if two_frame_replay is not None and info.get("eef_control_protocol") != EEF_CONTROL_PROTOCOL:
             raise ValueError("Two-frame demo recording requires the DROID v3 EEF control protocol")
         transition_valid = bool(info.get("transition_valid", True))
+        replay_obs = info.pop("replay_observations", obs)
         if transition_valid:
             # DROID obs_t.hil_action is a 6-D normalized base-frame label.
             # The environment rotates/rescales it once to the 7-D EEF replay action
@@ -131,7 +138,7 @@ def main(_):
                     "intervene_action", info.get("executed_policy_action", actions)
                 )
             current = dict(
-                observations=obs,
+                observations=replay_obs,
                 actions=np.asarray(actions).copy(),
                 next_observations=next_obs,
                 rewards=rew,
@@ -152,6 +159,13 @@ def main(_):
             two_frame_replay.reset()
         
         pbar.set_description(f"Return: {returns}")
+        pbar.set_postfix_str(f"valid samples: {len(trajectory)}")
+        if not transition_valid and not trajectory and getattr(config, "DROID_RTC_ENABLED", False):
+            empty_heartbeats += 1
+            if empty_heartbeats % 50 == 0:
+                print("\n[Demos] No valid execution samples yet. Space cannot save an empty trajectory; "
+                      "the classifier waits for valid execution feedback. "
+                      f"RTC feedback: {info.get('rtc_feedback', {})}", flush=True)
 
         obs = next_obs
         if done or truncated:
@@ -160,6 +174,14 @@ def main(_):
             succeeded = bool(info.get("succeed", False))
 
             if succeeded and trajectory:
+                if not transition_valid:
+                    # A Space tap can arrive between executed-command events.
+                    # Record the episode outcome on its last real transition;
+                    # do not invent a heartbeat action or replace its images.
+                    last = trajectory[-1]
+                    last.update(rewards=rew, masks=0.0, dones=True)
+                    last["infos"].update(succeed=True, terminal_signal_on_heartbeat=True,
+                        termination_reason=info.get("termination_reason", "manual_reward"))
                 for transition in trajectory:
                     transitions.append(copy.deepcopy(transition))
                 success_count += 1
@@ -172,9 +194,12 @@ def main(_):
                 # 每轮成功轨迹正式入库后刷新缓存，写入耗时由复位窗口吸收
                 _save_cache(transitions, success_count)
             else:
-                print("DROID session has no complete successful two-frame trajectory; discarded.")
+                print("DROID session has no complete successful trajectory; discarded. "
+                      f"success_signal={succeeded}, valid_samples={len(trajectory)}, "
+                      f"RTC feedback={info.get('rtc_feedback', {})}")
             trajectory = []
             returns = 0
+            empty_heartbeats = 0
 
             if success_count < success_needed:
                 # KeyboardSignalWrapper waits for a fresh Space press/release.

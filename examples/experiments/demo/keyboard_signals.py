@@ -1,6 +1,7 @@
 """Keyboard replacements for the legacy reward and mark input fields."""
 
 import threading
+import time
 
 import gymnasium as gym
 import numpy as np
@@ -103,15 +104,24 @@ class KeyboardSignalWrapper(gym.Wrapper):
             terminated = True
             info["succeed"] = True
             info["termination_reason"] = "manual_reward"
+        if (terminated or truncated) and getattr(self.env.unwrapped, "rtc_enabled", False):
+            self.env.unwrapped.pause_policy()
         return observation, reward, terminated, truncated, info
 
     def reset(self, **kwargs):
         if self._started:
             self.signals.begin_reset()
+            if getattr(self.env.unwrapped, "rtc_enabled", False):
+                self.env.unwrapped.pause_policy()
             print("请将机械臂/物体复位，随后重新按下并释放空格开始下一轮。")
             # DROID must keep receiving responses for its HIL master to move
             # the robot during reset. These zero-policy steps are not recorded.
             while not self.signals.reset_confirmed():
+                if getattr(self.env.unwrapped, "rtc_enabled", False):
+                    # RTC continues HIL and independent feedback during reset.
+                    # It needs no Gym response pump, which would re-enable policy.
+                    time.sleep(.02)
+                    continue
                 if self._boundary:
                     self.env.reset()
                     self._boundary = False

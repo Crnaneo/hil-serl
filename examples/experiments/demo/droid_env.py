@@ -35,6 +35,19 @@ from serl_launcher.utils.gripper_utils import discretize_gripper_command
 EEF_CONTROL_PROTOCOL = "absolute_target_obs_normalized_action_v3"
 
 
+def require_replay_action_scale(transition, expected_scale, source):
+    """Refuse ambiguous/old normalized actions after an execution-scale change."""
+    stored = (transition.get("infos") or {}).get("policy_eef_delta_scale")
+    scale = np.asarray(stored, dtype=np.float64)
+    expected = np.asarray(expected_scale, dtype=np.float64)
+    if (scale.shape != (6,) or not np.all(np.isfinite(scale))
+            or not np.allclose(scale, expected, rtol=1e-6, atol=0)):
+        raise ValueError(
+            f"{source}: missing or incompatible policy_eef_delta_scale; "
+            f"record new demonstrations/buffers at {expected.tolist()}"
+        )
+
+
 def _pack_array(value):
     """Encode NumPy values exactly like openpi_client.msgpack_numpy."""
     if isinstance(value, (np.ndarray, np.generic)) and value.dtype.kind in ("V", "O", "c"):
@@ -108,17 +121,17 @@ class DroidPolicyServerEnv(gym.Env):
         self.camera_mapping = dict(config.CAMERA_MAPPING)
         self.max_episode_length = int(getattr(config, "MAX_EPISODE_LENGTH", 0))
         self.hz = float(getattr(config, "CONTROL_HZ", 10.0))
-        self.eef_target_limit_mode = getattr(config, "EEF_TARGET_LIMIT_MODE", "unbounded")
+        self.eef_target_limit_mode = getattr(config, "EEF_TARGET_LIMIT_MODE", "bounded")
         if self.eef_target_limit_mode not in ("bounded", "unbounded"):
             raise ValueError("EEF_TARGET_LIMIT_MODE must be bounded or unbounded")
 
         # HIL-SERL actions are normalized EEF-frame deltas. Keep that policy
-        # contract independent from DROID's larger base-frame IK limits.
+        # contract explicit alongside DROID's base-frame execution normalization.
         self.policy_translation_delta_scale = float(
-            getattr(config, "HIL_SERL_TRANSLATION_DELTA_SCALE", 0.01)
+            getattr(config, "HIL_SERL_TRANSLATION_DELTA_SCALE", 0.2)
         )
         self.policy_rotation_delta_scale = float(
-            getattr(config, "HIL_SERL_ROTATION_DELTA_SCALE", 0.06)
+            getattr(config, "HIL_SERL_ROTATION_DELTA_SCALE", 0.2)
         )
         self.action_scale = np.array(
             [self.policy_translation_delta_scale] * 3
@@ -126,19 +139,32 @@ class DroidPolicyServerEnv(gym.Env):
             dtype=np.float64,
         )
 
-        # DROID RobotIKSolver.cartesian_velocity_to_delta constraints.
+        # Current native impedance execution scales, not SI velocities or
+        # the legacy Franky IK conversion quanta (0.075 m / 0.15 rad).
         self.translation_delta_scale = float(
-            getattr(config, "DROID_TRANSLATION_DELTA_SCALE", 0.075)
+            getattr(config, "DROID_TRANSLATION_DELTA_SCALE", 0.2)
         )
         self.rotation_delta_scale = float(
-            getattr(config, "DROID_ROTATION_DELTA_SCALE", 0.15)
+            getattr(config, "DROID_ROTATION_DELTA_SCALE", 0.2)
         )
         self.droid_action_scale = np.array(
             [self.translation_delta_scale] * 3 + [self.rotation_delta_scale] * 3,
             dtype=np.float64,
         )
-        if np.any(self.action_scale <= 0) or np.any(self.droid_action_scale <= 0):
-            raise ValueError("HIL-SERL and DROID Cartesian action scales must be positive")
+        if (not np.all(np.isfinite(self.action_scale))
+                or not np.all(np.isfinite(self.droid_action_scale))
+                or np.any(self.action_scale <= 0) or np.any(self.droid_action_scale <= 0)):
+            raise ValueError("HIL-SERL and DROID Cartesian action scales must be finite and positive")
+        self.workspace = None
+        lower = getattr(config, "DROID_WORKSPACE_MIN", None)
+        upper = getattr(config, "DROID_WORKSPACE_MAX", None)
+        if lower is not None or upper is not None:
+            lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+            if (lower.shape != (3,) or upper.shape != (3,)
+                    or not np.all(np.isfinite(lower)) or not np.all(np.isfinite(upper))
+                    or np.any(lower >= upper)):
+                raise ValueError("DROID workspace must contain finite increasing xyz bounds")
+            self.workspace = (lower, upper)
         self.policy_to_droid_scale = self.action_scale / self.droid_action_scale
         worst_group_norms = np.array(
             [
@@ -146,10 +172,12 @@ class DroidPolicyServerEnv(gym.Env):
                 np.linalg.norm(self.policy_to_droid_scale[3:]),
             ]
         )
-        if np.any(worst_group_norms > 1.0):
+        # A unit-norm projection of multi-axis commands is expected when the
+        # policy uses the full backend range. Warn only for oversized axes.
+        if np.any(self.policy_to_droid_scale > 1.0):
             print(
                 "[DROID] Warning: configured HIL-SERL action scale can saturate "
-                "DROID's translation/rotation group-norm clip; worst normalized "
+                "DROID's translation/rotation group-norm limit; worst normalized "
                 f"group norms={worst_group_norms.tolist()}"
             )
         self.gripper_motion_deadband = float(
@@ -262,6 +290,7 @@ class DroidPolicyServerEnv(gym.Env):
             ),
             "policy_eef_delta_scale": self.action_scale.tolist(),
             "hil_gripper_action_space": "discrete_open_close_hold",
+            "policy_gripper_action_space": "position",
             "hil_gripper_deadband": self.gripper_motion_deadband,
             "action_layout": ["dx", "dy", "dz", "drx", "dry", "drz", "gripper_position"],
             "policy_translation_delta_scale_m": self.policy_translation_delta_scale,
@@ -405,6 +434,8 @@ class DroidPolicyServerEnv(gym.Env):
         return np.concatenate([relative_position, relative_euler]).astype(np.float32)
 
     def _construct_obs(self, protocol_obs):
+        if self._eef_protocol(protocol_obs) is not None:
+            self._validate_execution_contract(protocol_obs)
         pose = self._require_vector(
             protocol_obs,
             ("observation/cartesian_position", "state.cartesian_position"),
@@ -486,6 +517,24 @@ class DroidPolicyServerEnv(gym.Env):
                 f"{EEF_CONTROL_PROTOCOL}: actions already belong to obs_t"
             )
         return protocol
+
+    def _validate_execution_contract(self, protocol_obs):
+        """Reject backend settings that would silently change replay meaning."""
+        scale = self._optional_vector(
+            protocol_obs, ("observation/eef_action_scale", "eef_action_scale"), 6
+        )
+        if scale is not None and not np.allclose(
+            scale, self.droid_action_scale, rtol=1e-6, atol=0
+        ):
+            raise ValueError(
+                "DROID eef_action_scale does not match configured DROID action scales; "
+                "update EnvConfig to match the NUC before recording or training"
+            )
+        mode = protocol_obs.get(
+            "observation/eef_target_limit_mode", protocol_obs.get("eef_target_limit_mode")
+        )
+        if mode is not None and mode != self.eef_target_limit_mode:
+            raise ValueError("DROID eef_target_limit_mode does not match EnvConfig")
 
     @staticmethod
     def _action_step(protocol_obs):
@@ -671,8 +720,16 @@ class DroidPolicyServerEnv(gym.Env):
         wire_action[:3] = self._limit_unit_norm(normalized_base[:3]).astype(np.float32)
         wire_action[3:6] = self._limit_unit_norm(normalized_base[3:]).astype(np.float32)
 
-        # If custom scales ever trigger DROID's group-norm limit, transform the
-        # command actually sent back to the EEF policy frame for replay.
+        if self.eef_control_protocol is not None and self.workspace is not None:
+            position = self.curr_cartesian_position[:3]
+            target = position + wire_action[:3] * self.droid_action_scale[:3]
+            clipped_target = np.clip(target, *self.workspace)
+            wire_action[:3] = (clipped_target - position) / self.droid_action_scale[:3]
+            if np.linalg.norm(wire_action[:3]) > 1.0 + 2e-5:
+                raise ValueError("Current EEF pose is too far outside the configured DROID workspace")
+
+        # Transform the command after group/workspace limiting back to the
+        # EEF policy frame so replay describes the target PC2 will submit.
         executed_base_delta = wire_action[:6] * self.droid_action_scale
         executed_eef_delta = np.empty(6, dtype=np.float64)
         executed_eef_delta[:3] = rotation.inv().apply(executed_base_delta[:3])
@@ -827,6 +884,8 @@ class DroidPolicyServerEnv(gym.Env):
             "action_step": action_step,
             "policy_wire_action": wire_action,
             "executed_policy_action": executed_policy_action,
+            "policy_eef_delta_scale": self.action_scale.tolist(),
+            "droid_eef_delta_scale": self.droid_action_scale.tolist(),
         }
         if hil_action is not None:
             info["hil_action"] = hil_action
@@ -936,6 +995,8 @@ class DroidLocalHorizonWrapper(gym.Wrapper):
             terminated = True
             info["local_horizon_reached"] = True
             info["termination_reason"] = "local_horizon_reached"
+        if (terminated or truncated) and getattr(self.env.unwrapped, "rtc_enabled", False):
+            self.env.unwrapped.pause_policy()
         return observation, reward, terminated, truncated, info
 
 
@@ -1003,4 +1064,6 @@ class DroidRewardClassifierWrapper(gym.Wrapper):
         else:
             self.episode_succeeded = bool(info.get("succeed", False))
         info["succeed"] = self.episode_succeeded
+        if (terminated or truncated) and getattr(self.env.unwrapped, "rtc_enabled", False):
+            self.env.unwrapped.pause_policy()
         return observation, reward, terminated, truncated, info
