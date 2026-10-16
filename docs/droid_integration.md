@@ -1,12 +1,177 @@
 # DROID × HIL-SERL integration
 
-`examples/experiments/demo` now runs as a DROID-compatible policy server. DROID
-owns the robot, cameras, HIL controller, action submission, and 10 Hz timing;
-HIL-SERL owns inference, reward inference, replay buffers, and learning.
+`examples/experiments/demo` defaults to the current DROID **RTC single-action
+mode (`chunk_size=1`)**. DROID owns sensing, HIL arbitration, future execution
+slots, and the native impedance controller. HIL-SERL independently serves
+predictions and consumes actual-command feedback for reward/replay/learning.
+
+## Current RTC setup
+
+Start the usual demo recorder or actor; no extra HIL-SERL RTC flag is needed.
+On PC2 select `cartesian_velocity`, `control_hz=10`, and this RTC configuration
+(also available as DROID's `config/fr3/rtc_single_step.json`):
+
+```json
+{"enabled": true, "chunk_size": 1, "t1": 0.1, "t2": 0.1, "t3": 0.1, "x": 0.3}
+```
+
+PC2 determines this rollout's physical action scale; HIL-SERL accepts it without
+comparing against `EnvConfig.ACTION_SCALE`. `exec_horizon=1` does not replace RTC `chunk_size=1`.
+The server explicitly rejects H>1, nonzero `expected_delay_steps`, past execution
+slots, invalid scales, or a different action/reference protocol.
+
+Before sensing/inference/HIL execution starts, DROID sends on the inference
+WebSocket:
+
+```json
+{"message_type":"rtc_initialize","rtc_protocol":"droid_rtc_observation_reference_v1",
+ "episode_id":"ROLLOUT_ID","execution_action_scale":[0.01,0.01,0.01,0.06,0.06,0.06],
+ "action_dt":0.1,"chunk_size":1,"policy_gripper_action_space":"signed_close_hold_open"}
+```
+
+The server advertises `rtc_initialization_protocol=droid_rtc_initialize_v1`,
+responds with `status=initialized`, and echoes every contract field, including
+the scale and initialization protocol. `execution_action_scale` is six finite
+positive values `[st,st,st,sr,sr,sr]`, translation in metres and rotation in radians.
+The same episode's requests/feedback must agree with its initialized scale;
+another episode may choose different values. Initialization retries are idempotent.
+Older senders with explicit per-message scales can still establish the contract
+on their first inference/feedback message. Missing both initialization and a
+declared scale is an error; HIL-only sessions never guess a local default.
+
+The static source-scale fields in handshake metadata remain stable compatibility
+fields declaring full normalized action bounds. They do not determine this
+rollout's execution scale. Both `rtc_infer.execution_action_scale` and the
+`execution_action_scale` on every feedback event carry DROID's actual scale.
+Converters retain each message's scale, so another connection/episode cannot
+change the normalization of an in-flight prediction or queued transition.
+
+`DroidRTCServerEnv` advertises `droid_rtc_observation_reference_v1`,
+`rtc_conditioning=prefix_and_delay`, `rtc_delta_reference=chunk_observation_v1`,
+and `supported_chunk_sizes=[1]`. H=1's only generated slot is after the latency
+budget, so its immutable prefix is empty and `expected_delay_steps=0`.
+This uses the existing pixel Hybrid SAC generator for that single slot; it
+does not support multi-action RTC prefix conditioning.
+
+Inference requests use `message_type=rtc_infer` and a nested `observation`.
+The independent inference callback reads an immutable actor/learner policy
+snapshot, flattens/stacks the request's own observation, and returns `(1,7)`.
+Episode, epoch, request ID, `action_dt`, and `plan_start_step` are preserved.
+All six Cartesian deltas are decoded against **that request's fixed reference
+pose**, never the observation at response or execution time. HIL-SERL rotates
+EEF-frame policy deltas into the base frame and clips components to `[-1,1]`,
+including after rotation. Policy values are never sent in physical units or
+multiplied by the old fixed scale. DROID forms the absolute target using
+`clip(wire_action[:6]) * execution_action_scale` and the frozen observation pose;
+rotations compose as rotation vectors. The configured workspace limit is retained.
+There is no additional unit-vector norm projection. It never predicts or returns `action_references`.
+
+The seventh wire dimension now uses `policy_gripper_action_space=signed_close_hold_open`:
+`-1=close`, `0=hold`, `+1=open`. DROID resolves hold against the last actually
+submitted gripper endpoint. In particular, a close followed by hold does not
+replace its target with a transient measured opening.
+
+## RTC feedback and replay
+
+The server advertises `rtc_feedback_protocol=droid_rtc_events_v1`. DROID opens
+a second WebSocket for `rtc_feedback`; it neither closes nor waits for the
+inference connection. ACK means `ingress_received`, not a completed learner
+update. PC2's journal remains the durable retry source. Event IDs are deduplicated
+in memory (last 32,768); observation references resolve against a bounded cache
+of the last 512 converted observations. An unresolved reference, malformed
+command label, or full actor queue fails ingress explicitly without ACK.
+Restarting the server requires a fresh rollout or replaying the journal's
+observation definitions before their references.
+
+Feedback WebSocket closure, including cancellation without a close frame,
+ends the current local episode with an invalid boundary transition. It does
+not latch an ingress error or close the inference socket; a new feedback
+connection can resume after reset. A genuine malformed event or queue failure
+still stops collection, with the original exception included in the message.
+
+Only `transition` events for actual `POLICY`/`HUMAN` submissions with
+`submission_status=rpc_returned`, valid pre/post observations, and
+`action_label_kind=commanded_not_measured` produce replay. HUMAN feedback works
+without policy requests. Sensor-only HIL intents, predictions, overwritten
+commands, HOLD, preview, unknown submissions, missing/stale frames, and retired
+epochs do not become samples. `rpc_returned` is submission acknowledgment;
+native adoption status is retained without claiming every command was applied.
+
+`learning_action` is normalized and checked against `sent_target` using its
+`action_reference_pose`, which may be the earlier inference/HIL sampling pose.
+Replay reconstructs `sent_target` relative to the actual execution pre-observation,
+divides by that event's scale, then rotates into the policy EEF frame. Gripper
+commands come from the actual signed label. SpaceMouse's threshold/exponent-mapped
+normalized intent is retained separately in `info.hil_action` (six axes, optionally
+plus gripper), clipped to `[-1,1]`; it is never divided by the old fixed scale or
+substituted for the actual submitted target.
+An executed target outside the policy action box is excluded without clipping
+it into a different target. `info.replay_observations` carries the correct
+execution pre-observation through the actor/demo recorder even when preceding
+Gym calls were HOLD heartbeats or unrelated predictions.
+
+Task rewards come from the existing local classifier/Space/Shift logic when
+PC2 has no task-outcome hook. PC2's `training_ready=false` due solely to missing
+task outcome fields does not invalidate otherwise complete execution feedback.
+No replay sample is fabricated for a manual terminal signal on an invalid
+heartbeat. The existing single-step SAC objective/discount is retained per
+accepted command, with real `dt` and command-duration metadata saved; this is
+not a new delay-aware or variable-duration critic.
+
+RTC disables the old two-frame request pairing and always uses explicit next
+images. Saved data has `replay_schema=rtc_executed_command_v1`; loading old
+one/two-frame demo files, caches, or buffers into RTC training fails explicitly.
+Each row saves `execution_action_scale` and matching policy/wire scale metadata.
+Demo/cache/learner loading validates the stored scale and normalized action box,
+without comparing against the fake learner environment's fallback scale.
+The scale is retained as metadata rather than adding new model features; data
+from different physical scales is not automatically rescaled into a single
+physical action space.
+Collect fresh RTC demonstrations and use a new checkpoint directory, for example
+from the `examples` directory:
+
+```sh
+python record_demos.py --exp_name=demo --successes_needed=20
+python train_rlpd.py --learner --exp_name=demo --checkpoint_path=learned_gripper_rtc_run --demo_path=demo_data/NEW_RTC_DEMOS.pkl
+python train_rlpd.py --actor --exp_name=demo --checkpoint_path=learned_gripper_rtc_run
+```
+
+Raw feedback camera selection must match PC2's policy-builder selection.
+Defaults match the current local DROID camera IDs. Override before launching
+the recorder/actor if PC2 uses different cameras:
+
+```sh
+export HIL_SERL_RTC_CAMERA_MAPPING='{"exterior_0":"37322041_left","exterior_1":"37818728_left","wrist":"19006932_left"}'
+```
+
+Raw BGRA frames are converted to RGB and resized/padded like DROID's inference
+images. A missing or black required camera is an error; no view is guessed.
+
+During local reset, inference returns zero Cartesian deltas plus signed gripper
+hold, feedback continues, and reset samples are discarded. Space confirmation
+rebases the relative pose and resumes the policy. This does not cancel targets
+already scheduled on PC2; use DROID's HIL/Stop authority for physical reset.
+Session/recovery/disconnect boundaries cannot connect replay across episodes.
+
+Local contract tests (including the actual DROID client/codec/Worker with a fake
+robot) can be run with:
+
+```sh
+PYTHONPATH=examples:serl_launcher:tests:/path/to/openpi/packages/openpi-client/src \
+DROID_INFRA_ROOT=/path/to/droid-infra python -m pytest tests/test_droid_rtc_env.py -q
+```
+
+## Legacy adapter reference
+
+The remainder documents the older request/response adapter. Select it only for
+an older DROID client with `HIL_SERL_DROID_RTC=0`; current DROID's RTC evaluation
+entrypoints require the RTC adapter above. Legacy gripper wire values are
+explicitly declared as `policy_gripper_action_space=position`.
 
 ## Control sequence
 
-The control path is strictly serialized:
+The policy WebSocket retains one response per request. In a per-step DROID
+execution loop, the sequence is:
 
 1. DROID captures `obs_t` and samples the master in the same acquisition
    phase. It fixes the current HIL absolute target and its same-step
@@ -20,9 +185,9 @@ The control path is strictly serialized:
 6. DROID pushes `obs_t+1`.
 
 On the HIL-SERL side, `reset()` waits for the first request. `step(action_t)`
-replies to that request and blocks until `obs_t+1`, preserving the Gym
-step boundary. The actor and demo recorder write the transition after
-`obs_t+2` arrives; DROID continues sending an action on every observation.
+replies to that request and blocks until the next request. This is a WebSocket
+request boundary; DROID owns when a response executes. With consecutive control
+observations, the actor and demo recorder write the transition after `obs_t+2`.
 
 The DROID policy client must use `exec_horizon=1`,
 `control_hz=10`, `action_space=cartesian_velocity`, and
@@ -31,16 +196,42 @@ DROID `codex/hil-eef` branch, enabling this setting follows measured slave
 joints using the original joint-position follow path. Under
 `absolute_target_obs_normalized_action_v3`, `cartesian_velocity` remains the policy wire
 action type; robot submission uses `cartesian_position` for both policy and
-HIL. The NUC computes one differential IK update from its local feedback.
-This is not a persistent absolute-EEF servo. See the protocol below.
+HIL. The current NUC uses native Cartesian impedance control: the absolute
+goal enters its latest-target slot and 1 kHz torque loop. Policy evaluation
+does not use the legacy Franky differential IK/joint-stream path.
 
-The server advertises `eef_target_limit_mode=unbounded` by default, matching
-the current DROID NUC default (`DROID_EEF_UNLIMITED_TARGETS=1`). Set
-`HIL_SERL_EEF_TARGET_LIMIT_MODE=bounded` only when the NUC is configured for
-bounded targets too. This mode does not enlarge the HIL-SERL policy action
-box: its existing scale is 1 cm / 0.06 rad per axis. A human target outside
-that representable range is rejected before being recorded rather than
-silently clipped into a false training label.
+Synchronous or asynchronous inference/execution is configured on DROID at
+startup. HIL-SERL does not advertise a forced execution mode or reject async
+`control_mode` snapshots. It continues returning one normalized `(1, 7)` EEF
+action per request. The current DROID branch defaults to background inference;
+its existing `chunk_execution_mode=sync` implements joint-position chunk
+convergence and currently excludes Cartesian/HIL evaluation. Selecting a
+per-step synchronous EEF loop is a DROID-side capability, independent of this
+adapter's delta-pose conversion.
+
+The existing two-frame replay checks remain: skipped control-step observations
+are excluded rather than treated as consecutive frames. Accepting an async
+request does not add execution acknowledgments or variable-delay replay
+alignment; those require the actual executed-action history from DROID.
+The native 1 kHz impedance loop is unaffected.
+
+As of 2026-10-11, the default configuration matches
+`droid-infra/config/fr3/cartesian_impedance.json`:
+
+- `ACTION_SCALE=0.2`: translation in metres, rotation vector in radians;
+- policy and wire scales both `0.2 m / 0.2 rad`;
+- `eef_target_limit_mode=bounded`;
+- workspace xyz minimum `[-1, -1, -0.1]`, maximum `[1, 1, 1.5]`;
+- independent HIL translation/rotation norm limits `0.2 m / 0.2 rad` on PC2.
+
+Keep these values synchronized with NUC preparation metadata. PC2 rescales
+the advertised policy box by backend/source scale and labels HIL using the
+backend execution scale; a mismatch can invalidate replay even if normalized
+responses look correct. `HIL_SERL_EEF_TARGET_LIMIT_MODE` may override the mode
+for another backend, but must match that backend. HIL targets outside the
+representable policy range are rejected before replying or recording.
+When supplied, the observation's `eef_action_scale` and `eef_target_limit_mode`
+are checked against the server configuration, including on policy-only steps.
 
 ## Wire protocol
 
@@ -80,8 +271,10 @@ Each DROID request must contain:
 - `observation/action_will_execute`: bool `(1,)`; v3 preview steps never enter replay
 - `observation/gripper_action_enabled`: bool `(1,)`; disabled means hold for
   both submitted commands and replay labels
+- `observation/eef_action_scale`: float64 `(6,)`, effective NUC delta scales;
+  the unprefixed alias is accepted, and older clients may omit it
 - `hil_action` / `observation/hil_action`: new EEF HIL client fields, float32 `(6,)`,
-  same-step base-frame target error divided by DROID's `0.075 m / 0.15 rad`
+  same-step base-frame target error divided by DROID's `0.2 m / 0.2 rad`
   scale, normalized with the same semantics as policy wire actions and without gripper
 - `hil_action_valid` / `observation/hil_action_valid`: bool `(1,)`, same-step
   intervention validity; older clients omit both pairs (missing HIL labels are
@@ -119,10 +312,10 @@ The neural policy and replay buffer retain HIL-SERL's EEF-frame convention.
 For the orientation `R_base_eef` contained in `s_t`, the adapter computes:
 
 ```text
-delta_eef = a_policy * [0.01 m, 0.06 rad]
+delta_eef = a_policy * [0.2 m, 0.2 rad]
 delta_base.translation = R_base_eef * delta_eef.translation
 delta_base.rotation    = R_base_eef * delta_eef.rotation
-a_droid = delta_base / [0.075 m, 0.15 rad]
+a_droid = delta_base / [0.2 m, 0.2 rad]
 ```
 
 The same rotation is applied to linear and angular components. Intervention
@@ -131,31 +324,26 @@ EEF-frame. The action actually sent to DROID remains base-frame as required by
 `cartesian_velocity`.
 
 DROID's first six wire values are normalized to `[-1, 1]`. Translation and
-rotation are each additionally constrained to unit L2 norm, matching
-`RobotIKSolver.cartesian_velocity_to_delta`, which applies these limits:
+rotation are each constrained to unit L2 norm by the adapter and PC2's
+`EEFActionContract`. A single-axis action of `1` requests `0.2 m` or `0.2 rad`;
+`0.2` requests `0.04 m` or `0.04 rad`. Multi-axis vectors share each norm
+budget. These are target deltas, not velocity commands or native trajectory
+speed limits; the outer request cadence remains 10 Hz.
 
-- translation: DROID full scale `1.0 -> 0.075 m`, nominally 1.125 m/s;
-- rotation: DROID full scale `1.0 -> 0.15 rad`, nominally 2.25 rad/s.
-
-Those nominal velocities come from DROID's internal 15 Hz IK conversion. The
-outer policy request cadence is independently configured to 10 Hz.
-
-With the default HIL-SERL scales, policy full-scale translation maps to only
-`0.01/0.075 = 0.1333` of DROID translation range, and policy full-scale
-rotation maps to `0.06/0.15 = 0.4` of its rotation range. This prevents normal
-policy output from repeatedly saturating DROID's IK clip. Both policy and
-DROID scales are explicit configuration values. Replay stores the normalized
-EEF policy action corresponding to the command actually sent after any DROID
-group-norm limiting. For v3 HIL, DROID limits the target to this same
-representable policy range before freezing and sending it. The server verifies
-that the target and label agree; it does not silently clip a larger executed
-target into a smaller replay action.
+The adapter mirrors the NUC workspace clip before replying, then transforms
+the final physical delta back to the EEF policy frame for replay. PC2 also
+clips workspace before submitting the absolute target. HIL uses independent
+physical norm limits from NUC metadata, followed by workspace clipping. With
+the current equal `0.2` scales and limits those HIL labels fit the policy box.
+The server checks the final HIL target against its label without silently
+clipping a larger target into a smaller replay action. Increasing backend HIL
+limits beyond the policy range requires a corresponding adapter/data change.
 
 In v3 the rotational delta is a base-frame rotation vector. DROID forms
 `R_target = Exp(delta_rotation_base) * R_obs_t`; absolute poses on the NUC wire
-still contain XYZ Euler angles. The NUC uses
-`Log(R_target * R_nuc.T)` as the angular error for IK. There is no Euler-angle
-addition or subtraction in the action-label conversion.
+still contain XYZ Euler angles. The NUC uses its native quaternion-error
+impedance controller. There is no Euler-angle addition or subtraction in the
+action-label conversion.
 
 Internally, the learned gripper action remains the HIL-SERL three-way command:
 `-1=close`, `0=hold`, `+1=open`. Before the response is sent it is converted to
@@ -183,8 +371,8 @@ request.
 
 ### Measured TCP velocity: DROID support and adapter status
 
-The DROID NUC server now computes measured velocity using Franky's official
-Franka model, matching upstream HIL-SERL's base-environment calculation:
+The native impedance backend computes measured velocity using the Franka
+model Jacobian and measured joint velocities. The legacy Franky equivalent is:
 
 ```python
 state = robot.state
@@ -229,8 +417,8 @@ NUC 本地状态用于求解控制误差，不替换学习动作的参考状态�
 HIL（获取 obs_t 的阶段）：
 主臂关节快照 → 原主从关节映射 → 从臂目标关节 q_target
 → 从臂 FK → 原始从臂 EEF 目标
-→ 相对 obs_t 求差、限制到 policy 可表示范围 → 固定最终 EEF 目标
-→ hil_action_t = 最终目标相对 obs_t 的六维物理差值 / DROID 0.075/0.15
+→ 相对 obs_t 求差、施加独立 HIL 范数限幅及 workspace 裁剪 → 固定最终 EEF 目标
+→ hil_action_t = 最终目标相对 obs_t 的六维物理差值 / DROID 0.2/0.2
 
 Policy：
 obs_t → 模型输出归一化 EEF 系增量
@@ -239,7 +427,7 @@ obs_t → 模型输出归一化 EEF 系增量
 
 共同下游：
 绝对 EEF 目标 → NUC 读取反馈 B → 计算目标相对 B 的误差
-→ 共同限幅/差分 IK → q_B + Δq → 同一关节目标 worker → Franka
+→ native 最新目标槽 → 参考滤波/速度限制 → 1 kHz 笛卡尔阻抗力矩控制
 ```
 
 从臂 FK 的输入是映射后的**从臂目标关节角**，不是主臂关节角直接套入
@@ -249,14 +437,15 @@ obs_t → 模型输出归一化 EEF 系增量
 服务端 metadata 提供：
 
 - `policy_eef_delta_scale`：六元素 JSON 数值列表，默认
-  `[0.01, 0.01, 0.01, 0.06, 0.06, 0.06]`，EEF 系米/弧度；
+  `[0.2, 0.2, 0.2, 0.2, 0.2, 0.2]`，EEF 系米/弧度；
 - `eef_control_protocol`：`absolute_target_obs_normalized_action_v3`；
 - `hil_gripper_action_space`：`discrete_open_close_hold`；
-- `hil_gripper_deadband`：默认 `0.01`，用于客户端在固定目标前将
-  人工夹爪意图转换为 open/close/hold。
+- `hil_gripper_deadband`：保留兼容字段，默认 `0.01`；当前客户端以
+  主臂映射夹爪值 `>=0.5` 闭合、`<0.5` 张开，禁用夹爪时保持实测值。
 
-客户端先将原始 HIL 目标相对 `obs_t` 的差值转到 EEF 系，按 policy
-六维范围限制，再施加 DROID 平移/旋转组范数限制，重建并固定最终目标。
+当前客户端对原始 HIL 目标相对 `obs_t` 的平移/旋转向量分别施加
+NUC 独立物理范数限制（当前均为 `0.2`），随后裁剪 workspace 并固定目标。
+未提供独立 HIL 限幅的旧 backend 继续使用共享 policy 范围与组范数限制。
 原始 FK 目标与最终提交目标分开记录；`hil_action` 标签只对应后者。
 这样不会出现“机械臂收到较大目标，replay 却悄悄裁成较小动作”。
 
@@ -264,8 +453,8 @@ obs_t → 模型输出归一化 EEF 系增量
 
 ```python
 # Base frame, normalized DROID action, no gripper.
-hil_action = [delta_x/0.075, delta_y/0.075, delta_z/0.075,
-              delta_rx/0.15, delta_ry/0.15, delta_rz/0.15]
+hil_action = [delta_x/0.2, delta_y/0.2, delta_z/0.2,
+              delta_rx/0.2, delta_ry/0.2, delta_rz/0.2]
 delta_p = p_target - p_obs_t                                    # metres
 delta_r = (R_target * R_obs_t.inv()).as_rotvec()                  # radians
 ```
@@ -273,7 +462,7 @@ delta_r = (R_target * R_obs_t.inv()).as_rotvec()                  # radians
 `hil_action` / `observation/hil_action` 为 float32 `(6,)`；
 `hil_action_valid` / `observation/hil_action_valid` 为 bool `(1,)`。
 `hil_action` 是**最终固定目标的归一化 DROID 命令标签**；其对应目标已完成
-上述幅度限制。物理差值通过逐项乘 `[0.075]*3 + [0.15]*3` 恢复，不要把它
+上述幅度限制。物理差值通过逐项乘 `[0.2]*6` 恢复，不要把它
 与限制前的原始 FK 目标误差混为一谈。
 旋转是基座系 rotation vector，不能用 Euler 分量相减。
 
@@ -292,11 +481,9 @@ Policy 步骤 `hil_action_valid=False`；HIL 有效零动作仍为 `True`，包�
 | 1，且不同于本步观测值 | −1：close |
 | 本步观测值 | 0：hold |
 
-客户端根据主臂映射得到的连续夹爪意图相对上次明确意图的变化，超过
-deadband 时选择 open/close 端点，并锁存 0/1 目标，直到主臂给出新的
-反向意图。每次进入 HIL 重置锁存；尚无明确变化时保持本步观测值。
-主臂夹爪停住后，不会因为从臂反馈越过原连续中间目标而自动反向，避免
-在 open/close 之间振荡。线上 `hil_gripper_target` 始终为实际提交目标。
+当前客户端将主臂映射得到的连续夹爪意图按中点离散化：`>=0.5` 为
+闭合目标 `1`，`<0.5` 为张开目标 `0`；禁用夹爪时保持本步实测值。
+线上 `hil_gripper_target` 始终为实际提交目标，不根据从臂运动方向反推。
 
 夹爪没有到位、实际还在反方向运动，都不改变这个命令标签。
 `gripper_action_enabled=False` 时，两路提交和 replay 都保持 hold。
@@ -330,13 +517,13 @@ HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步�
 
 协议要求 `exec_horizon=1`，每控制步都有一个请求；默认目标更新频率
 10 Hz，实际周期仍受推理、通信、日志与硬件状态影响。共享下游链路
-并不能保证硬件每步都执行完整，也不能消除 NUC worker 队列等待。
+并不能保证机械臂每步到达目标；native 最新目标槽也可能被下一目标覆盖。
 
 #### HIL-SERL 校验与入库
 
 `DroidPolicyServerEnv.step()` 在响应之前保存当前请求标签，并验证：
 
-1. 将 `hil_action` 乘 DROID `0.075/0.15` 后，必须与固定目标相对精确
+1. 将 `hil_action` 乘 DROID `0.2/0.2` 后，必须与固定目标相对精确
    `obs_t` 的位置差/旋转向量一致；
 2. 将恢复后的两组三维物理向量用 `R_obs_t.T` 转到 EEF 系，再除以 policy 六维
    action scale；结果必须在 policy 范围内，并满足 DROID 组范数限制；
@@ -356,6 +543,11 @@ HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步�
 两帧 replay 使用 `reward_t + γ reward_t+1`，非终止 bootstrap 系数为
 `γ²`；图像也显式保存 `obs_t+2`，不能再用相邻 replay 记录推断下一帧。
 一帧旧数据不与两帧数据混合，加载旧演示或 replay 文件会报错。
+每条新 transition 的 `infos` 还记录 `policy_eef_delta_scale` 和
+`droid_eef_delta_scale`。RLPD 加载示范、在线 buffer、干预 buffer 及
+录制器恢复缓存时校验 policy 尺度；缺少标记或仍为旧 `0.01/0.06`
+的数据会被拒绝。请重新采集示范并使用新的 checkpoint 目录，避免
+旧策略权重与新执行幅度混用；现有权重文件本身不包含可校验的尺度标记。
 当前配对保留 `obs_t` 的 HIL/policy 命令标签，但 `obs_t+2` 也受到
 `action_t+1` 影响；因此它是延迟归因的训练约定，并非证明单个动作
 独立决定两帧后的状态。断连、跳步、无效请求及 episode 边界会丢弃
@@ -372,9 +564,12 @@ actor 也有启动检查。必须使用默认的 `0`，禁止再次平移自主�
 缺少整对 HIL 标签时，旧模式码判为人工覆盖的 transition 会以
 `missing_hil_action` 跳过，不会退回用实测 EEF 位移伪造标签。
 这些旧语义不具备 v3 的目标一致性保证，应与 v3 数据分开采集和训练。
+连接旧 Franky backend 时必须显式恢复其 `0.075/0.15` 协议尺度，
+不能沿用当前 native impedance 的 `0.2/0.2` 默认值。
 
 完整客户端和 NUC 实现见相邻仓库
-[Evaluation EEF HIL v3 文档](../../droid-infra/docs/evaluation_hil_eef.md)。
+[笛卡尔阻抗控制文档](../../droid-infra/docs/cartesian_impedance_control.md) 和
+[评估策略接口](../../droid-infra/docs/evaluation_policy_api.md)。
 
 ## Markov alignment and 10 Hz deadline
 
@@ -539,19 +734,9 @@ PYTHONPATH=examples:serl_launcher python examples/train_rlpd.py \
 Old joint-state/two-camera checkpoints and pickle buffers are intentionally
 incompatible with this observation/action schema.
 
-## Required DROID 7-D response compatibility
+## DROID 7-D response compatibility
 
-The current desktop `droid-infra` working tree supports
-`cartesian_velocity`, but its WebSocket response validator still requires
-`(*, 8)` and assumes a padding value before the gripper. To consume this
-server's required `(1, 7)` response, DROID must consistently use the final
-element as the Cartesian gripper target:
-
-- validate Cartesian responses as `(*, 7)`;
-- pass Cartesian actions directly to `RobotEnv.step`;
-- use index 6 (or `action[-1]`) for the gripper;
-- keep 8-D handling only for joint action spaces and HIL joint-position
-  intervention actions.
-
-Until those DROID-side points are synchronized, its current validator will
-reject the server response before execution.
+The current desktop `droid-infra` working tree accepts this server's `(1, 7)`
+Cartesian response. Its action-space-aware validator and preparation path use
+the final element as the gripper target. No padding value is needed;
+joint action spaces retain their 8-D layout.
