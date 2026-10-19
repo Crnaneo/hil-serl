@@ -209,7 +209,7 @@ y = Σ γ^i r_{t+i} + γ^m M V(o_{t+m})
 
 ### 4.6 Learner 节流逻辑的影响
 
-当前 [Learner 节流逻辑](examples/train_rlpd.py#L1102-L1147) 按新增 replay 数据量分配更新预算。改成一块一条样本后，每秒允许的更新预算也会大致随 chunk 样本产生频率下降。
+当前 [Learner 节流逻辑](examples/train_rlpd.py#L1123-L1138) 按新增 replay 数据量分配更新预算。改成一块一条样本后，每秒允许的更新预算也会大致随 chunk 样本产生频率下降。
 
 ### 4.7 建议
 

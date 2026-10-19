@@ -134,9 +134,8 @@ def main(_):
             if info.get("hil_action_valid", False):
                 actions = info["intervene_action"]
             else:
-                actions = info.get(
-                    "intervene_action", info.get("executed_policy_action", actions)
-                )
+                actions = info.get("intervene_action", info.get(
+                    "replay_action", info.get("executed_policy_action", actions)))
             current = dict(
                 observations=replay_obs,
                 actions=np.asarray(actions).copy(),

@@ -4,6 +4,7 @@ import gymnasium as gym
 import numpy as np
 
 from experiments.demo.two_frame_replay import TwoFrameReplay
+from serl_launcher.data.data_store import ExplicitNextImageReplayBufferDataStore
 from serl_launcher.data.explicit_next_image_replay_buffer import ExplicitNextImageReplayBuffer
 
 
@@ -62,14 +63,17 @@ class TwoFrameReplayTest(unittest.TestCase):
         self.assertIsNone(aligner.push(row(1)))
 
 
-def image_buffer(capacity, keys=("image",), shape=(1, 2, 2, 3), **kwargs):
+def image_spaces(keys=("image",), shape=(1, 2, 2, 3)):
     space = gym.spaces.Dict({
         "state": gym.spaces.Box(-np.inf, np.inf, shape=(1,), dtype=np.float32),
         **{key: gym.spaces.Box(0, 255, shape=shape, dtype=np.uint8) for key in keys},
     })
+    return space, gym.spaces.Box(-1, 1, shape=(1,), dtype=np.float32)
+
+
+def image_buffer(capacity, keys=("image",), shape=(1, 2, 2, 3), **kwargs):
     return ExplicitNextImageReplayBuffer(
-        space, gym.spaces.Box(-1, 1, shape=(1,), dtype=np.float32),
-        capacity=capacity, image_keys=list(keys), **kwargs,
+        *image_spaces(keys, shape), capacity=capacity, image_keys=list(keys), **kwargs,
     )
 
 
@@ -146,6 +150,22 @@ class ExplicitNextImageReplayTest(unittest.TestCase):
             buffer.insert(image_row(5, 6, {"image": np.full((1, 2, 2, 3), 5, np.uint8)},
                                     {"image": np.zeros((1, 2, 2, 3), np.float32)}))
         self.assertEqual(len(buffer._tables["image"]), 2)
+
+    def test_data_store_insert_count_keeps_growing_past_capacity(self):
+        # The learner throttle budgets gradient steps from num_inserted; len()
+        # saturates at capacity and would stall training once replay is full.
+        store = ExplicitNextImageReplayBufferDataStore(*image_spaces(), capacity=2, image_keys=["image"])
+        for step in range(5):
+            store.insert(image_row(step, step + 1, {"image": np.full((1, 2, 2, 3), step, np.uint8)},
+                                   {"image": np.full((1, 2, 2, 3), step + 1, np.uint8)}))
+        self.assertEqual(len(store), 2)
+        self.assertEqual(store.num_inserted, 5)
+        bad = image_row(9, 9, {"image": np.zeros((1, 2, 2, 3), np.uint8)},
+                        {"image": np.zeros((1, 2, 2, 3), np.uint8)})
+        del bad["actions"]
+        with self.assertRaises(KeyError):
+            store.insert(bad)
+        self.assertEqual(store.num_inserted, 5)  # failed inserts are not counted
 
 
 if __name__ == "__main__":

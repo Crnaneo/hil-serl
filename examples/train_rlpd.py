@@ -593,29 +593,11 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     intervention_steps = 0      # episode 内干预步数
 
     # 新 DROID hil_action 和策略动作均为 obs_t 对应的命令标签。
-    # 延后 next_observations，不把 action 错配到 obs_(t+1)。
-    # v3 绝对目标协议已在 obs_t 阶段固定命令，禁止再次平移自主动作。
-    # 旧客户端的显式时序实验仍保留，但不得用于 v3 数据。
-    _align_delay = os.environ.get("HIL_ALIGN_ACTION_DELAY", "0") == "1"
-    if (
-        _align_delay
-        and getattr(env.unwrapped, "eef_control_protocol", None)
-        == "absolute_target_obs_normalized_action_v3"
-    ):
-        raise ValueError(
-            "HIL_ALIGN_ACTION_DELAY=1 is incompatible with "
-            "absolute_target_obs_normalized_action_v3"
-        )
-    # 在途的上一条自主命令，等待与它真正造成的下一条转移配对；
-    # 字段：action(EEF 执行动作) / grasp_penalty(该命令对应的夹爪惩罚)
-    _pending_auto = None
+    # 非 RTC 两帧 replay 只延后 next_observations，不把 action 错配到 obs_(t+1)。
     _two_frame_replay = (
         TwoFrameReplay(config.discount)
         if getattr(config, "DROID_REPLAY_OBSERVATION_DELAY_STEPS", 1) == 2
         else None
-    )
-    print_yellow(
-        f"[ACTOR] 观测/动作时序对齐(HIL_ALIGN_ACTION_DELAY)={'开启' if _align_delay else '关闭'}"
     )
 
     def _commit_transition(
@@ -624,10 +606,9 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     ):
         """按 replay schema 组装 transition 并写入缓冲区。
 
-        obs_in/action_in/next_obs_in 全部显式传入，以支持时序对齐后的重配对：
-        自主步会用上一条在途命令的 action 与当前 (obs, next_obs) 配对入库。
+        obs_in/action_in/next_obs_in 全部显式传入，以支持两帧 replay 的重配对。
         to_intvn=True 时额外写入干预/demo 缓冲区。grasp_penalty_override 用于
-        携带在途自主命令自身的夹爪惩罚（而非当前步的）。
+        携带被配对命令自身的夹爪惩罚（而非当前步的）。
         """
         tr = dict(
             observations=obs_in,
@@ -773,12 +754,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                     intervention_count += 1
                 already_intervened = True
             else:
-                # The adapter maps the norm-limited DROID base-frame command
-                # back into HIL-SERL's EEF frame. Store that executed semantic
-                # action rather than a raw sample the robot did not execute.
-                executed_policy_action = info.get("executed_policy_action")
-                if transition_valid and executed_policy_action is not None:
-                    actions = np.asarray(executed_policy_action).copy()
+                # RTC v2: replay_action is the action the policy sampled at the
+                # inference observation stored as this row's obs, like
+                # synchronous HIL-SERL. Base-frame/workspace clipping stays part
+                # of the environment. The legacy adapter only reports the
+                # executed command.
+                replay_action = info.get("replay_action", info.get("executed_policy_action"))
+                if transition_valid and replay_action is not None:
+                    actions = np.asarray(replay_action).copy()
                 already_intervened = False
 
             running_return += reward
@@ -799,35 +782,6 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                             to_intvn=bool(completed["infos"].get("hil_action_valid")),
                             grasp_penalty_override=completed.get("grasp_penalty"),
                         )
-                elif _align_delay:
-                    # 语义感知的一拍动作平移：把观测到的一拍转移归因于造成它的
-                    # 命令，使自主命令 a_t 的响应落在 o_{t+2}，即入库
-                    # (o_{t+1}, a_t, o_{t+2})。
-                    if already_intervened:
-                        # 人工动作使用本步 hil_action，立即入库（online+干预
-                        # 双写）。此显式启用的旧实验只平移自主动作，同时丢弃
-                        # 在途自主命令——它的落地拍已被人工接管覆盖，成因不纯。
-                        _commit_transition(
-                            obs, actions, next_obs, reward, done, info,
-                            to_intvn=True,
-                        )
-                        _pending_auto = None
-                    else:
-                        # 先结算上一条在途自主命令：它由 o_{t-1} 下发，真正体现在
-                        # 本拍 o_t→o_{t+1} 上，故用它的 action 与当前 (obs, next_obs)
-                        # 配对入库（仅 online）。首步或紧邻干预之后 _pending_auto
-                        # 为空则跳过（边界步丢弃）。
-                        if _pending_auto is not None:
-                            _commit_transition(
-                                obs, _pending_auto["action"], next_obs,
-                                reward, done, info, to_intvn=False,
-                                grasp_penalty_override=_pending_auto["grasp_penalty"],
-                            )
-                        # 再把当前自主命令挂起，等待它真正造成的下一拍转移。
-                        _pending_auto = {
-                            "action": np.asarray(actions).copy(),
-                            "grasp_penalty": info.get("grasp_penalty"),
-                        }
                 else:
                     # 默认同帧命令标签路径。
                     _commit_transition(
@@ -895,8 +849,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 already_intervened = False
                 client.update()
                 # KeyboardSignalWrapper handles Space reset confirmation and
-                # keeps DROID HIL responsive while the learner is paused.
-                client.request("send-stats", {"control": {"actor_resetting": True}})
+                # keeps DROID HIL responsive during the manual reset.
                 if _ep_success:
                     print_green("[任务成功] 请复位后重新按下并释放空格。")
                 elif info.get("mark", 0) == 1:
@@ -904,10 +857,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 else:
                     print_red("[Episode 结束] 请复位后重新按下并释放空格。")
                 obs, _ = env.reset()
-                _pending_auto = None  # 新 episode，丢弃跨界的在途自主命令
                 if _two_frame_replay is not None:
                     _two_frame_replay.reset()
-                client.request("send-stats", {"control": {"actor_resetting": False}})
                 ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
                 _t_reset = time.time()
 
@@ -1018,18 +969,6 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     )
     step = start_step
 
-    # ─── 训练早期：actor 人工复位期间暂停 learner，避免在停滞数据上过拟合 ───
-    # actor 进入/退出复位时通过 send-stats 的 "control" 字段通知 learner。
-    # 数据节流是"累计配额式"的，learner 可能持有未用完的配额余额，
-    # 复位期间会把余额跑在停滞数据上；此标志是即时刹车，与节流互补，故全程启用。
-    PAUSE_ON_RESET = True              # 复位期间是否暂停训练（全程生效）
-    reset_pause_flag = [False]         # 线程共享标志：actor 是否正在人工复位
-    UTD_WARN_THRESHOLD = 20            # critic_utd 超此值视为过高（online 数据严重不足），红色告警，可调
-    # checkpoint 挂起后最多再等多少步；超出则不再等复位窗口，直接强制落盘。
-    # 取 2×checkpoint_period；正常情况下一个 episode 约 190 learner 步就会遇到复位，
-    # 故该兜底仅在 actor 卡死/已退出/episode 长时间不结束时生效。
-    CKPT_PENDING_MAX_STEPS = 2000
-
     # ─── 大/小检查点策略 ───
     # 每 BIG_CKPT_PERIOD 步保存一个大检查点（永久保留）；
     # 每 checkpoint_period 步保存一个小检查点，只保留最新大检查点之后的，其余删除。
@@ -1039,19 +978,16 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     # learner 默认全速跑（本机 ~17.7 it/s），而 actor 只有 ~1.7 步/s，
     # 比例高达 10:1，等于把同一批极少的 online 数据反复训练上千次 → 记忆式过拟合
     # （表现为 critic_loss→0 但成功率不涨）。这里强制 learner 等待 actor 产出新数据。
-    # 实际 critic UTD = GRAD_STEPS_PER_ENV_STEP × cta_ratio；取 2 时为 2×2=4，
-    # 与原版 HIL-SERL（actor 10Hz 自然得到 1.77×2≈3.5）基本对齐。
+    # 实际 critic UTD = GRAD_STEPS_PER_ENV_STEP × cta_ratio；取 2 时为 2×2=4。
+    # 配额是累计式的：actor 复位/异常期间没有新数据，learner 用完余额后自动停在
+    # 节流等待里，数据恢复后自动继续，因此无需单独的"复位暂停"信令。
     GRAD_STEPS_PER_ENV_STEP = 2        # 每条新 online transition 最多允许的梯度步数，可调
-    THROTTLE_ENABLED = True            # 关掉即恢复原来的全速训练行为
+    THROTTLE_ENABLED = True            # 关掉即恢复原版全速训练行为
     _last_utd_msg = [""]               # UTD 日志去重，避免刷屏
 
     def stats_callback(type: str, payload: dict) -> dict:
         """接收 Actor 发来的统计信息并记录到 WandB。"""
         assert type == "send-stats", f"Invalid request type: {type}"
-        # 控制信令（复位暂停）不写入 wandb，仅更新共享标志
-        if "control" in payload:
-            reset_pause_flag[0] = bool(payload["control"].get("actor_resetting", False))
-            return {}
         if wandb_logger is not None:
             wandb_logger.log(payload, step=step)
         return {}  # not expecting a response
@@ -1077,8 +1013,10 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     pbar.update(len(replay_buffer) - pbar.n)  # Update progress bar
     pbar.close()
 
-    # 记录训练开始时的 online 数据量，节流逻辑只统计"本次运行新增"的数据
-    online_size_at_start = len(replay_buffer)
+    # 记录训练开始时的累计插入数，节流逻辑只统计"本次运行新增"的数据。
+    # 用 num_inserted 而非 len()：len() 到 replay_buffer_capacity 后不再增长，
+    # 会让节流误判为"没有新数据"而永久卡住 learner。
+    online_inserts_at_start = replay_buffer.num_inserted
 
     # 将初始策略网络参数发布给 Actor
     server.publish_network(agent.state.params)
@@ -1105,12 +1043,6 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
 
     # wait till the replay buffer is filled with enough data
     timer = Timer()
-
-    # ─── checkpoint 落盘时机：到点先挂起，等复位窗口再写 ───
-    # save_checkpoint 是同步阻塞 IO（含 ResNet 权重 + optimizer state），
-    # 在梯度步之间直接落盘会插入百毫秒级停顿；而 actor 人工复位期间训练本就已暂停，
-    # 是天然的落盘窗口。None 表示无挂起；非 None 时存储 (trigger_step, is_big)。
-    _ckpt_pending = None  # (trigger_step, is_big) 或 None
 
     def _get_big_ckpt_steps(ckpt_dir: str) -> set:
         """读取已记录的大检查点步数集合（跨重启持久化）。"""
@@ -1161,9 +1093,6 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     def _save_ckpt(cur_step: int, reason: str, is_big: bool = False) -> None:
         """落盘当前 agent 权重。
 
-        cur_step 用落盘时刻的真实步数（而非触发时的 step），使文件名忠实反映权重
-        对应的训练步数，续训时 latest_checkpoint 解析出的 start_step 才不会回退。
-
         大检查点（is_big=True）永久保留并记录到 big_checkpoints.txt；
         小检查点在每次保存后自动清理：只保留最新大检查点之后的。
         """
@@ -1193,35 +1122,18 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     for step in tqdm.tqdm(
         range(start_step, config.max_steps), dynamic_ncols=True, desc="learner"
     ):
-        # ─── actor 复位期间暂停训练（step 不前进，等复位完成再继续）───
-        _pause_start = None
-        while PAUSE_ON_RESET and reset_pause_flag[0]:
-            if _pause_start is None:
-                _pause_start = time.time()
-                print_yellow(f"[learner] actor 复位中，暂停训练 (step {step})")
-                # 复位窗口就是落盘窗口：此时训练已停，IO 不挤占梯度步时间
-                if _ckpt_pending:
-                    _trig, _big = _ckpt_pending
-                    _save_ckpt(step, f"复位窗口，触发于 step {_trig}", is_big=_big)
-                    _ckpt_pending = None
-            if time.time() - _pause_start > 300:  # 超时保护，防止 actor 异常导致永久卡死
-                print_yellow(f"[learner] 复位暂停超时，强制恢复训练 (step {step})")
-                break
-            time.sleep(0.1)
-        if _pause_start is not None:
-            print_yellow(f"[learner] 复位完成，恢复训练 (step {step})")
-
         # ─── 数据节流：梯度步不得超过 (新增 online 数据量 × GRAD_STEPS_PER_ENV_STEP) ───
         _throttle_start = None
         while THROTTLE_ENABLED and (step - start_step) > (
             GRAD_STEPS_PER_ENV_STEP
-            * max(len(replay_buffer) - online_size_at_start, 1)
+            * max(replay_buffer.num_inserted - online_inserts_at_start, 1)
         ):
             if _throttle_start is None:
                 _throttle_start = time.time()
             elif time.time() - _throttle_start > 60:
                 print_red(
-                    f"[learner] 已等待 actor 新数据 60s+（online={len(replay_buffer)}），"
+                    f"[learner] 已等待 actor 新数据 60s+（online inserts="
+                    f"{replay_buffer.num_inserted}），"
                     "请确认 actor 存活且未长时间处于人工复位"
                 )
                 _throttle_start = time.time()
@@ -1263,57 +1175,33 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
         if step % config.log_period == 0 and wandb_logger:
             wandb_logger.log(update_info, step=step)
             wandb_logger.log({"timer": timer.get_average_times()}, step=step)
-            # critic UTD：目标累计更新预算 40000 / 当前 online buffer transition 数
-            # 向下取整（online 数据很多时可为 0），仅用于观察，不改变训练更新逻辑
+            # 过拟合指标：本次运行的梯度步 / 本次运行新增的 online 数据量
+            # （critic UTD = 该值 × cta_ratio）
             online_size = len(replay_buffer)
-            critic_utd = 40000 // max(online_size, 1)
-            # 真实过拟合指标：本次运行的梯度步 / 本次运行新增的 online 数据量
-            new_online = max(online_size - online_size_at_start, 1)
+            new_online = max(replay_buffer.num_inserted - online_inserts_at_start, 1)
             grad_per_env = (step - start_step) / new_online
             wandb_logger.log(
                 {
                     "online_buffer_size": online_size,
-                    "critic_utd": critic_utd,
                     "grad_steps_per_env_step": grad_per_env,
                 },
                 step=step,
             )
             _utd_msg = (
                 f"[UTD] online_buffer={online_size} (+{new_online}), "
-                f"critic_utd≈{critic_utd}, grad/env≈{grad_per_env:.1f}"
+                f"grad/env≈{grad_per_env:.1f}"
             )
             # 只在数值变化时打印，避免刷屏
             if _utd_msg != _last_utd_msg[0]:
                 _last_utd_msg[0] = _utd_msg
-                if critic_utd > UTD_WARN_THRESHOLD:
-                    print_red(
-                        f"{_utd_msg}  ⚠️ online 数据严重不足，critic 易过拟合不收敛"
-                    )
-                else:
-                    print_yellow(_utd_msg)
+                print_yellow(_utd_msg)
 
         if (
             step > 0
             and config.checkpoint_period
             and step % config.checkpoint_period == 0
         ):
-            _is_big = (step % BIG_CKPT_PERIOD == 0)
-            if PAUSE_ON_RESET:
-                # 只挂起，实际落盘发生在下一次复位暂停窗口内
-                _ckpt_pending = (step, _is_big)
-                _tag = "大检查点" if _is_big else "小检查点"
-                print_yellow(
-                    f"[learner] {_tag}已挂起 (step {step})，等 actor 下一次复位落盘"
-                )
-            else:
-                # 未启用复位暂停时不存在落盘窗口，退化为到点立即保存
-                _save_ckpt(step, "到点立即", is_big=_is_big)
-
-        # 兜底：挂起后长时间未遇到复位时强制落盘，避免权重完全不落盘。
-        if _ckpt_pending and step - _ckpt_pending[0] >= CKPT_PENDING_MAX_STEPS:
-            _trig, _big = _ckpt_pending
-            _save_ckpt(step, f"挂起超 {CKPT_PENDING_MAX_STEPS} 步强制", is_big=_big)
-            _ckpt_pending = None
+            _save_ckpt(step, "到点保存", is_big=(step % BIG_CKPT_PERIOD == 0))
 
 
 ##############################################################################

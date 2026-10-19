@@ -17,7 +17,8 @@ import websockets.sync.client
 
 from experiments.demo.droid_env import DroidGripperPenaltyWrapper, pack_message, unpack_message
 from experiments.demo.droid_rtc_env import (
-    DroidRTCServerEnv, RTC_PROTOCOL, RTC_REFERENCE, RTC_REPLAY_SCHEMA, RTC_INITIALIZATION_PROTOCOL, require_rtc_replay,
+    DroidRTCServerEnv, RTC_PROTOCOL, RTC_REFERENCE, RTC_REPLAY_SCHEMA, RTC_LEGACY_REPLAY_SCHEMA,
+    RTC_INITIALIZATION_PROTOCOL, require_rtc_replay,
 )
 from test_droid_env import _Config, _free_port, _protocol_obs
 
@@ -57,6 +58,7 @@ def transition(event_id="transition", *, source="HUMAN", before_pose=None, targe
         "obs_collected_time": 1.4, "send_time": 1.41, "dt": .1,
         "submission_status": "rpc_returned", "pre_observation_valid": True,
         "action_label_kind": "commanded_not_measured", "sent_target": target,
+        "post_sensor_check": {"protocol": "native_and_sdk_after_submit_v1", "valid": True},
         "learning_action": np.r_[delta / scale, -1. if target[-1] == 1 else 1.],
         "training_ready": False, "missing_outcome_fields": ["reward", "terminated", "truncated"], **fields,
         "execution_action_scale": scale,
@@ -201,20 +203,111 @@ class DroidRTCTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "newly recorded"):
             require_rtc_replay({"infos": {"replay_observation_delay_steps": 2}}, "old demo", env.action_scale)
 
-    def test_policy_feedback_reencodes_at_execution_observation_and_preserves_hold(self):
+    def decide(self, env, request_id, action, pose=None, **fields):
+        """Run one inference; return the formatted observation the policy saw."""
+        seen = []
+        env.set_policy(lambda obs: (seen.append(obs), (np.asarray(action, dtype=float), "v"))[1])
+        env._infer(request(pose, request_id=request_id, **fields))
+        return seen[0]
+
+    def test_policy_row_stores_the_sampled_action_at_its_inference_observation(self):
         env = self.env()
+        seen = self.decide(env, "r1", [.3, 0, 0, 0, 0, 0, 0], pose=[.01, 0, 0, 0, 0, 0])
         event = transition(source="POLICY", before_pose=[.03, 0, 0, 0, 0, 0],
-                           target=[.05, 0, 0, 0, 0, 0, 1])
+                           target=[.05, 0, 0, 0, 0, 0, 1], request_id="r1")
         event["learning_action"][-1] = 0  # Holding the closed endpoint while measured grip is .4.
         env._feedback(event)
         info = env.step(np.ones(7))[-1]
+        # The executed command is kept for diagnostics only.
         np.testing.assert_allclose(info["executed_policy_action"], [.1, 0, 0, 0, 0, 0, 0], atol=1e-7)
+        np.testing.assert_allclose(info["replay_action"], [.3, 0, 0, 0, 0, 0, 0], atol=1e-7)
+        for key in ("tcp_pose", "tcp_vel", "gripper_pose"):
+            np.testing.assert_array_equal(info["replay_observations"]["state"][key], seen["state"][key])
+        np.testing.assert_array_equal(info["replay_observations"]["images"]["wrist"], seen["images"]["wrist"])
+        self.assertEqual(info["replay_schema"], RTC_REPLAY_SCHEMA)
+        self.assertEqual(info["replay_next_observation"], "pre_observation")  # No successor known.
+        self.assertAlmostEqual(info["decision_to_send_s"], .41)
         self.assertNotIn("intervene_action", info)
+        require_rtc_replay({"infos": info, "actions": info["replay_action"]}, "v2 policy row")
+
+    def test_policy_row_without_its_inference_is_excluded(self):
+        env = self.env()
+        env._feedback(transition(source="POLICY", request_id="never-inferred"))
+        self.assertTrue(env._transitions.empty())
+        self.assertEqual(env._feedback_diagnostics()["exclusions"], {"missing_decision_observation": 1})
+
+    def test_policy_row_waits_for_the_next_decision_observation(self):
+        env = self.env()
+        self.decide(env, "r1", [.2, 0, 0, 0, 0, 0, 0], pose=[.01, 0, 0, 0, 0, 0])
+        second = self.decide(env, "r2", [-.2, 0, 0, 0, 0, 0, 0], pose=[.02, 0, 0, 0, 0, 0])
+        env._feedback(transition("k1", source="POLICY", request_id="r1", next_command_id="command:k2"))
+        self.assertTrue(env._transitions.empty())  # Successor decision not known yet.
+        env._feedback(transition("k2", source="POLICY", request_id="r2"))
+        obs, _, _, _, info = env.step(np.zeros(7))
+        self.assertEqual(info["command_id"], "command:k1")
+        self.assertEqual(info["replay_next_observation"], "decision")
+        np.testing.assert_array_equal(obs["state"]["tcp_pose"], second["state"]["tcp_pose"])
+        np.testing.assert_allclose(info["replay_action"], [.2, 0, 0, 0, 0, 0, 0], atol=1e-7)
+        info = env.step(np.zeros(7))[-1]
+        self.assertEqual(info["command_id"], "command:k2")
+        np.testing.assert_allclose(info["replay_action"], [-.2, 0, 0, 0, 0, 0, 0], atol=1e-7)
+        self.assertEqual(env._feedback_diagnostics()["decisions"]["next_decision"], 1)
+
+    def test_policy_row_successor_fallbacks_and_pause(self):
+        env = self.env()
+        self.decide(env, "r1", [.2, 0, 0, 0, 0, 0, 0])
+        # A HUMAN takeover chooses from its pre-observation: the row's own post-observation.
+        env._feedback(transition("k1", source="POLICY", request_id="r1", next_command_id="command:h2"))
+        env._feedback(transition("h2"))
+        self.assertEqual(env.step(np.zeros(7))[-1]["replay_next_observation"], "pre_observation")
+        self.assertEqual(env.step(np.zeros(7))[-1]["command_id"], "command:h2")
+        # A lost successor event still releases the row.
+        env._feedback(transition("k3", source="POLICY", request_id="r1", next_command_id="command:lost"))
+        env._feedback(transition("h5"))
+        self.assertEqual(env.step(np.zeros(7))[-1]["replay_next_observation"], "command_unseen")
+        env.step(np.zeros(7))
+        # Space/Shift (pause) drops a waiting row instead of pairing it across episodes.
+        env._feedback(transition("k6", source="POLICY", request_id="r1", next_command_id="command:k7"))
+        env.pause_policy()
+        self.assertIsNone(env._pending_policy)
+        # Even an incomplete successor command resolves the waiting row.
+        env.reset()
+        self.decide(env, "r8", [.2, 0, 0, 0, 0, 0, 0], obs_collected_time=2.)
+        env._feedback(transition("k8", source="POLICY", request_id="r8", next_command_id="command:k9",
+                                 send_time=2.1))
+        env._feedback({"type": "transition_incomplete", "event_id": "k9", "episode_id": "episode",
+                       "control_epoch": 0, "command_id": "command:k9", "source": "POLICY",
+                       "request_id": "missing", "observation": None, "next_observation": None,
+                       "reason": "no_post_command_observation"})
+        self.assertEqual(env.step(np.zeros(7))[-1]["replay_next_observation"], "pre_observation")
+
+    def test_policy_row_keeps_raw_action_when_the_wire_is_clipped(self):
+        env = self.env()
+        # Yawed 45 degrees: a saturated xy action rotates to 1.41 in base x and is clipped.
+        self.decide(env, "r1", [1, 1, 0, 0, 0, 0, 0], pose=[0, 0, 0, 0, 0, np.pi / 4])
+        stats = env._decision_diagnostics()
+        self.assertEqual(stats["wire_clipped"], 1)
+        self.assertGreater(stats["wire_clip_max"], .4)
+        self.assertEqual(stats["tcp_vel_missing"], 1)
+        env._feedback(transition(source="POLICY", request_id="r1", before_pose=[0, 0, 0, 0, 0, np.pi / 4],
+                                 target=[.2, .2, 0, 0, 0, np.pi / 4, 1]))  # EEF-frame x is 1.41 at execution.
+        info = env.step(np.zeros(7))[-1]
+        self.assertTrue(info["executed_action_outside_box"])
+        np.testing.assert_array_equal(info["replay_action"], [1, 1, 0, 0, 0, 0, 0])
+
+    def test_legacy_rtc_rows_are_accepted_only_for_human_commands(self):
+        human = {"replay_schema": RTC_LEGACY_REPLAY_SCHEMA, "source": "HUMAN", "execution_action_scale": [.2] * 6}
+        require_rtc_replay({"infos": human}, "v1 demo")
+        with self.assertRaisesRegex(ValueError, "v1 RTC POLICY rows"):
+            require_rtc_replay({"infos": {**human, "source": "POLICY"}}, "v1 buffer")
 
     def test_invalid_executions_and_unrepresentable_delayed_targets_never_enter_replay(self):
         env = self.env()
         cases = ({"source": "HOLD"}, {"submission_status": "preview_only"},
                  {"submission_status": "unknown"}, {"pre_observation_valid": False},
+                 {"post_sensor_check": {}},
+                 {"post_sensor_check": None},
+                 {"post_sensor_check": {"protocol": "native_and_sdk_after_submit_v1", "valid": False}},
                  {"next_observation": None}, {"target": [1, 0, 0, 0, 0, 0, 1]})
         for i, fields in enumerate(cases):
             env._feedback(transition(str(i), **fields))
@@ -487,6 +580,67 @@ class DroidRTCTest(unittest.TestCase):
         self.assertEqual(client.infer_rtc(wire_request)["policy_version"], "v-real-codec")
 
     @unittest.skipUnless(os.environ.get("DROID_INFRA_ROOT"), "Set DROID_INFRA_ROOT for actual Worker feedback")
+    def test_actual_worker_pairs_consecutive_policy_commands_by_decision(self):
+        sys.path.insert(0, os.environ["DROID_INFRA_ROOT"])
+        self.addCleanup(sys.path.remove, os.environ["DROID_INFRA_ROOT"])
+        from droid.evaluation.eef_actions import EEFActionContract
+        from droid.evaluation.rtc_control import RTCSession, RTCWorker
+        from droid.evaluation.rtc_protocol import RTCConfig as ClientConfig
+
+        env = self.env()
+        now, events = [10.], []
+        scale = np.array([.05] * 3 + [.1] * 3)
+        env._initialize(initialization("worker-pair", scale))
+        def emit(event):
+            event = {"event_id": str(len(events)), "execution_action_scale": scale, **event}
+            events.append(event)
+            env._feedback(event)
+        session = RTCSession(ClientConfig(enabled=True, chunk_size=1, x=0), emit, clock=lambda: now[0],
+                             episode_id="worker-pair")
+        contract = EEFActionContract(env._server_metadata(), require_hil=True)
+        contract.configure_action_scale(scale[0], scale[3])
+        robot = SimpleNamespace(step_eef=Mock(side_effect=lambda *a, **kw: {"control_timing": {
+            "action_command_sequence": 7, "native_submit_end_perf_counter_ns": int(now[0] * 1e9)}}),
+            _robot=SimpleNamespace(hold_position=Mock(return_value=True)))
+        worker = RTCWorker(session, robot, contract)
+        def observation(pose):
+            obs = raw_observation(pose)
+            obs["robot_state"].update(native_applied_sequence=7, native_sample_monotonic_ns=int(now[0] * 1e9))
+            obs["timestamp"] = {"robot_state": {"read_start": int(now[0] * 1000),
+                "read_start_monotonic_ns": int(now[0] * 1e9)}}
+            obs["camera_timestamp_ns"] = {key.rsplit("_", 1)[0]: int((now[0] - .01) * 1e9)
+                                         for key in obs["image"]}
+            return obs
+        seen, actions = [], [np.array([.1, 0, 0, 0, 0, 0, -1]), np.array([-.1, 0, 0, 0, 0, 0, -1])]
+        def decide(pose):
+            envelope = session.request_snapshot(contract, True)
+            envelope["observation"] = _protocol_obs("s", pose, .4, 0)
+            session.merge(envelope, worker.codec.decode(env._infer(envelope), envelope))
+        session.publish_observation(observation(np.zeros(6)), now[0])
+        env.reset()
+        env.set_policy(lambda obs: (seen.append(obs), (actions[len(seen) - 1], "pair"))[1])
+        decide(np.zeros(6))
+        now[0] = 10.1
+        worker.submit(session.select(), session.publish_observation(observation([.002, 0, 0, 0, 0, 0]), now[0]))
+        decide([.002, 0, 0, 0, 0, 0])
+        now[0] = 10.2
+        # Submitting the second command completes the first, naming it as next_command_id.
+        worker.submit(session.select(), session.publish_observation(observation([.004, 0, 0, 0, 0, 0]), now[0]))
+        self.assertEqual(events[-2]["type"], "transition")
+        self.assertTrue(env._transitions.empty())  # First row waits for its successor's decision.
+        now[0] = 10.3
+        worker.complete_previous(session.publish_observation(observation([.006, 0, 0, 0, 0, 0]), now[0]))
+        obs, _, _, _, info = env.step(np.zeros(7))
+        self.assertTrue(info["transition_valid"], info)
+        self.assertEqual(info["replay_next_observation"], "decision")
+        np.testing.assert_allclose(info["replay_action"], actions[0], atol=1e-7)
+        np.testing.assert_array_equal(info["replay_observations"]["state"]["tcp_pose"], seen[0]["state"]["tcp_pose"])
+        np.testing.assert_array_equal(obs["state"]["tcp_pose"], seen[1]["state"]["tcp_pose"])
+        info = env.step(np.zeros(7))[-1]
+        self.assertEqual(info["replay_next_observation"], "pre_observation")
+        np.testing.assert_allclose(info["replay_action"], actions[1], atol=1e-7)
+
+    @unittest.skipUnless(os.environ.get("DROID_INFRA_ROOT"), "Set DROID_INFRA_ROOT for actual Worker feedback")
     def test_actual_worker_feedback_round_trip_policy_and_human(self):
         sys.path.insert(0, os.environ["DROID_INFRA_ROOT"])
         self.addCleanup(sys.path.remove, os.environ["DROID_INFRA_ROOT"])
@@ -505,8 +659,18 @@ class DroidRTCTest(unittest.TestCase):
         session = RTCSession(ClientConfig(enabled=True, chunk_size=1, x=0), emit, clock=lambda: now[0], episode_id="worker-scale")
         contract = EEFActionContract(env._server_metadata(), require_hil=True)
         contract.configure_action_scale(scale[0], scale[3])
-        robot = SimpleNamespace(step_eef=Mock(return_value={}), _robot=SimpleNamespace(hold_position=Mock(return_value=True)))
+        robot = SimpleNamespace(step_eef=Mock(side_effect=lambda *a, **kw: {"control_timing": {
+            "action_command_sequence": 7, "native_submit_end_perf_counter_ns": int(now[0] * 1e9)}}),
+            _robot=SimpleNamespace(hold_position=Mock(return_value=True)))
         worker = RTCWorker(session, robot, contract)
+        def post_observation(pose=None):
+            obs = raw_observation(pose)
+            obs["robot_state"].update(native_applied_sequence=7, native_sample_monotonic_ns=int(now[0] * 1e9))
+            obs["timestamp"] = {"robot_state": {"read_start": int(now[0] * 1000),
+                "read_start_monotonic_ns": int(now[0] * 1e9)}}
+            obs["camera_timestamp_ns"] = {key.rsplit("_", 1)[0]: int((now[0] - .01) * 1e9)
+                                         for key in obs["image"]}
+            return obs
         before = session.publish_observation(raw_observation(), now[0])
         env.reset()
         env.set_policy(lambda obs: (np.array([.1, 0, 0, 0, 0, 0, -1]), "actual-worker"))
@@ -522,11 +686,14 @@ class DroidRTCTest(unittest.TestCase):
         executed = worker.submit(selected, before)
         self.assertEqual(executed["learning_action"][-1], -1)
         now[0] = 10.2
-        after = session.publish_observation(raw_observation([.003, 0, 0, 0, 0, 0]), now[0])
+        after = session.publish_observation(post_observation([.003, 0, 0, 0, 0, 0]), now[0])
         worker.complete_previous(after)
+        self.assertTrue(events[-1]["post_sensor_check"]["valid"], events[-1]["post_sensor_check"])
         info = env.step(np.zeros(7))[-1]
         self.assertTrue(info["transition_valid"])
         np.testing.assert_allclose(info["executed_policy_action"], [.06, 0, 0, 0, 0, 0, -1], atol=1e-7)
+        np.testing.assert_allclose(info["replay_action"], [.1, 0, 0, 0, 0, 0, -1], atol=1e-7)
+        self.assertAlmostEqual(info["decision_to_send_s"], .1)
         np.testing.assert_array_equal(info["execution_action_scale"], scale)
 
         session.change_mode(True)
@@ -539,8 +706,9 @@ class DroidRTCTest(unittest.TestCase):
         session.publish_hil(before["obs"], np.zeros(7), np.array([.01, 0, 0, 0, 0, 0, 0]), {}, session.epoch)
         worker.submit(session.select(), before)
         now[0] = 10.5
-        after = session.publish_observation(raw_observation(), now[0])
+        after = session.publish_observation(post_observation(), now[0])
         worker.complete_previous(after)
+        self.assertTrue(events[-1]["post_sensor_check"]["valid"], events[-1]["post_sensor_check"])
         info = env.step(np.zeros(7))[-1]
         self.assertTrue(info["hil_action_valid"])
         np.testing.assert_allclose(info["intervene_action"], [.2, 0, 0, 0, 0, 0, 1], atol=1e-7)

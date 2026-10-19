@@ -14,7 +14,6 @@ and then waits for the next observation.
 from __future__ import annotations
 
 import copy
-import os
 import queue
 import threading
 import time
@@ -511,11 +510,6 @@ class DroidPolicyServerEnv(gym.Env):
         )
         if protocol is not None and protocol != EEF_CONTROL_PROTOCOL:
             raise ValueError(f"Unsupported DROID EEF control protocol: {protocol!r}")
-        if protocol is not None and os.environ.get("HIL_ALIGN_ACTION_DELAY", "0") == "1":
-            raise ValueError(
-                "HIL_ALIGN_ACTION_DELAY=1 is incompatible with "
-                f"{EEF_CONTROL_PROTOCOL}: actions already belong to obs_t"
-            )
         return protocol
 
     def _validate_execution_contract(self, protocol_obs):

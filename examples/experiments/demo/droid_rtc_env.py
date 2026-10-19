@@ -4,7 +4,7 @@ Inference is independent of Gym stepping. Gym consumes executed-command events,
 including HUMAN commands for which DROID never makes an inference request.
 """
 
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 import copy
 import queue
 import threading
@@ -25,7 +25,12 @@ RTC_PROTOCOL = "droid_rtc_observation_reference_v1"
 RTC_REFERENCE = "chunk_observation_v1"
 RTC_FEEDBACK_PROTOCOL = "droid_rtc_events_v1"
 RTC_INITIALIZATION_PROTOCOL = "droid_rtc_initialize_v1"
-RTC_REPLAY_SCHEMA = "rtc_executed_command_v1"
+# v2: POLICY rows store the policy's own (inference observation, sampled action,
+# next decision observation), as synchronous HIL-SERL does. HUMAN rows keep v1's
+# (pre-observation, executed command, next pre-observation) meaning.
+RTC_REPLAY_SCHEMA = "rtc_decision_command_v2"
+RTC_LEGACY_REPLAY_SCHEMA = "rtc_executed_command_v1"
+RTC_DECISION_CACHE_SIZE = 64
 # Events the actor consumes. DROID still journals every event locally. Its
 # feedback socket is serial and acknowledged; uploading 40 Hz observations and
 # inference diagnostics saturates it, its bounded queue then skips events, and
@@ -56,7 +61,11 @@ def require_rtc_replay(transition, source, action_scale=None):
     """Validate the stored normalization, never the learner's fallback config."""
 
     info = transition.get("infos") or {}
-    if info.get("replay_schema") != RTC_REPLAY_SCHEMA:
+    schema = info.get("replay_schema")
+    if schema == RTC_LEGACY_REPLAY_SCHEMA and info.get("source") != "HUMAN":
+        raise ValueError(f"{source}: v1 RTC POLICY rows are labelled at the execution observation; "
+                         "newly recorded decision-command data is required")
+    if schema not in (RTC_REPLAY_SCHEMA, RTC_LEGACY_REPLAY_SCHEMA):
         raise ValueError(f"{source}: RTC requires newly recorded actual-command feedback data")
     scale = execution_action_scale(info.get("execution_action_scale", info.get("policy_eef_delta_scale")))
     for key in ("policy_eef_delta_scale", "droid_eef_delta_scale"):
@@ -112,6 +121,13 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         self._late_epoch_transitions = 0
         self._droid_recoveries = 0
         self._feedback_disconnects = 0
+        # request_id -> the observation and sampled action the policy produced.
+        self._decisions = OrderedDict()
+        # A POLICY row waits for its successor command to learn the next decision observation.
+        self._pending_policy = None
+        self._decision_stats = Counter()
+        self._decision_clip_max = 0.
+        self._decision_latency = deque(maxlen=512)
         self._metadata_action_scale = self.droid_action_scale.copy()
         self.raw_camera_mapping = dict(getattr(config, "RTC_CAMERA_MAPPING", {}))
         if not self.fake_env:
@@ -125,6 +141,8 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
             supported_chunk_sizes=[1], rtc_feedback_protocol=RTC_FEEDBACK_PROTOCOL,
             rtc_initialization_protocol=RTC_INITIALIZATION_PROTOCOL,
             rtc_feedback_event_types=list(RTC_FEEDBACK_EVENT_TYPES),
+            rtc_image_keys=list(self.camera_mapping.values()),
+            rtc_replay_sensor_check="native_and_sdk_after_submit_v1",
             action_scale_source="client_session",
             policy_eef_delta_scale=self._metadata_action_scale.tolist(),
             policy_translation_delta_scale_m=float(self._metadata_action_scale[0]),
@@ -145,6 +163,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         with self._cv:
             self._policy_enabled = False
             self._generation += 1
+            self._pending_policy = None
             while not self._transitions.empty():
                 self._transitions.get_nowait()
 
@@ -287,6 +306,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         return wire.astype(np.float32)
 
     def _infer(self, request):
+        started_ns = time.monotonic_ns()
         if request.get("rtc_protocol") != RTC_PROTOCOL or request.get("delta_reference") != RTC_REFERENCE:
             raise ValueError("RTC requires the chunk-observation reference protocol")
         if type(request.get("chunk_size")) is not int or request["chunk_size"] != 1:
@@ -313,22 +333,111 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         if not np.isfinite(reference_gripper) or not np.isclose(reference_gripper, measured, atol=1e-6):
             raise ValueError("RTC reference_gripper must match the request observation")
         self._publish_observation(wire, request.get("obs_collected_time"))
+        validated_ns = time.monotonic_ns()
         with self._inference_lock:
+            acquired_ns = time.monotonic_ns()
             with self._cv:
                 callback, enabled, generation = self._policy_callback, self._policy_enabled, self._generation
             converter = self._converter(wire)
             obs = converter._construct_obs(wire)
-            action, version = (callback(self.format_observation(obs)) if callback is not None and enabled
+            model_obs = self.format_observation(obs)
+            callback_start_ns = time.monotonic_ns()
+            decided = callback is not None and enabled
+            action, version = (callback(model_obs) if decided
                                else (np.zeros(7, dtype=np.float32), "hold"))
+            # Materialize asynchronous device results before stopping the timer.
+            action = np.asarray(action)
+            callback_end_ns = time.monotonic_ns()
             with self._cv:
                 if not self._policy_enabled or generation != self._generation:
+                    decided = False
                     action, version = np.zeros(7, dtype=np.float32), "hold"
             wire_action = self._normalized_wire_action(converter, action)
+            if decided:
+                self._record_decision(request, wire, converter, action, wire_action)
+            ended_ns = time.monotonic_ns()
             response = {key: request[key] for key in ("episode_id", "control_epoch", "request_id", "action_dt")}
             response.update(rtc_protocol=RTC_PROTOCOL, delta_reference=RTC_REFERENCE,
                             chunk_id=f"{request['request_id']}:chunk", start_step=request["plan_start_step"],
-                            actions=wire_action[None], policy_version=str(version))
+                            actions=wire_action[None], policy_version=str(version),
+                            server_timing={
+                                "validation_ms": (validated_ns - started_ns) / 1e6,
+                                "inference_lock_wait_ms": (acquired_ns - validated_ns) / 1e6,
+                                "observation_conversion_ms": (callback_start_ns - acquired_ns) / 1e6,
+                                "policy_callback_ms": (callback_end_ns - callback_start_ns) / 1e6,
+                                "action_conversion_ms": (ended_ns - callback_end_ns) / 1e6,
+                                "infer_handler_ms": (ended_ns - started_ns) / 1e6,
+                            })
             return response
+
+    def _record_decision(self, request, wire, converter, action, wire_action):
+        """Keep what the policy saw and sampled until its executed command reports back."""
+        # The replay label is the action in the policy's action box. Base-frame
+        # rotation and workspace clipping stay part of the environment, as in
+        # synchronous HIL-SERL where the env clips inside step().
+        action = np.clip(np.asarray(action, dtype=np.float32), -1, 1)
+        rotation = Rotation.from_euler("xyz", converter.curr_cartesian_position[3:])
+        unclipped = np.r_[rotation.apply(action[:3]), rotation.apply(action[3:6])]
+        clip = float(np.max(np.abs(unclipped - wire_action[:6])))
+        with self._cv:
+            self._decisions[request["request_id"]] = {
+                "wire": wire, "action": action.copy(),
+                "identity": (request["episode_id"], request["control_epoch"]),
+                "obs_collected_time": request.get("obs_collected_time"),
+                "wire_clip": clip,
+            }
+            self._decisions.move_to_end(request["request_id"])
+            while len(self._decisions) > RTC_DECISION_CACHE_SIZE:
+                self._decisions.popitem(last=False)
+            self._decision_stats["requests"] += 1
+            self._decision_stats["wire_clipped"] += int(clip > 1e-5)
+            self._decision_clip_max = max(self._decision_clip_max, clip)
+            if "observation/tcp_vel" not in wire and "state.tcp_vel" not in wire:
+                self._decision_stats["tcp_vel_missing"] += 1
+
+    def _decision_diagnostics(self):
+        with self._cv:
+            stats = dict(self._decision_stats)
+            latency = np.asarray(self._decision_latency, dtype=float)
+            clip_max = self._decision_clip_max
+        requests = max(stats.get("requests", 0), 1)
+        result = {**stats, "wire_clipped_ratio": round(stats.get("wire_clipped", 0) / requests, 3),
+                  "wire_clip_max": round(clip_max, 4)}
+        if latency.size:
+            result.update(decision_to_send_s_p50=round(float(np.percentile(latency, 50)), 4),
+                          decision_to_send_s_p95=round(float(np.percentile(latency, 95)), 4),
+                          decision_to_send_s_max=round(float(latency.max()), 4))
+        return result
+
+    def _queue_sample(self, sample, next_observation):
+        """Caller holds _cv. sample = (obs_wire, next_wire, reward, done, truncated, info)."""
+        obs_wire, next_wire, reward, done, truncated, info = sample
+        info["replay_next_observation"] = next_observation
+        self._decision_stats[f"next_{next_observation}"] += 1
+        try:
+            self._transitions.put_nowait((obs_wire, next_wire, reward, done, truncated, info))
+        except queue.Full as error:
+            raise RuntimeError("RTC actor feedback queue full; retain PC2 journal for retry") from error
+        self._feedback_queued += 1
+        self._cv.notify_all()
+
+    def _resolve_pending_policy(self, event):
+        """Caller holds _cv. Complete the waiting POLICY row with its successor's decision frame."""
+        pending, self._pending_policy = self._pending_policy, None
+        if pending is None:
+            return
+        sample, next_command_id = pending
+        if event.get("command_id") != next_command_id:
+            # The successor's event was lost. sample[1] is its pre-observation,
+            # the next best state.
+            self._queue_sample(sample, "command_unseen")
+            return
+        decision = self._decisions.get(event.get("request_id")) if event.get("source") == "POLICY" else None
+        if decision is not None and decision["identity"] == (event.get("episode_id"), event.get("control_epoch")):
+            self._queue_sample((sample[0], decision["wire"], *sample[2:]), "decision")
+        else:
+            # HUMAN/HOLD successors are chosen at their pre-observation (sample[1]).
+            self._queue_sample(sample, "pre_observation")
 
     def _publish_observation(self, wire, sampled_at=None):
         with self._cv:
@@ -409,6 +518,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                             self._pending_boundary = "droid_session_ended"
                             # Mode switches keep queued commands; only a new
                             # DROID session invalidates them.
+                            self._pending_policy = None
                             while not self._transitions.empty():
                                 self._transitions.get_nowait()
                         if event.get("type") == "recovery_boundary":
@@ -432,17 +542,20 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                 if after is not None and sampled_at is not None:
                     sampled_at += float(event["dt"])
                 self._publish_observation(after if after is not None else before, sampled_at)
+            if event.get("type") in ("transition", "transition_incomplete"):
+                # This command is the successor of any waiting POLICY row.
+                with self._cv:
+                    self._resolve_pending_policy(event)
             if event.get("type") == "transition":
                 sample = self._executed_transition(event, before, after)
                 with self._cv:
                     if (sample is not None and self._policy_enabled
                             and float(event.get("send_time", float("-inf"))) >= self._replay_after):
-                        try:
-                            self._transitions.put_nowait(sample)
-                        except queue.Full as error:
-                            raise RuntimeError("RTC actor feedback queue full; retain PC2 journal for retry") from error
-                        self._feedback_queued += 1
-                        self._cv.notify_all()
+                        if (event["source"] == "POLICY" and not sample[3] and not sample[4]
+                                and event.get("next_command_id")):
+                            self._pending_policy = (sample, event["next_command_id"])
+                        else:
+                            self._queue_sample(sample, "terminal" if sample[3] or sample[4] else "pre_observation")
                     elif sample is None:
                         self._feedback_exclusions[self._last_exclusion or "invalid_transition"] += 1
                     elif not self._policy_enabled:
@@ -473,18 +586,24 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                     "queued_samples": self._feedback_queued, "feedback_backlog_s": round(self._feedback_backlog, 3),
                     "late_epoch_transitions": self._late_epoch_transitions,
                     "droid_recoveries": self._droid_recoveries, "feedback_disconnects": self._feedback_disconnects,
-                    "last_execution": copy.deepcopy(self._last_execution)}
+                    "last_execution": copy.deepcopy(self._last_execution),
+                    "decisions": self._decision_diagnostics()}
 
     def _executed_transition(self, event, before, after):
         # Local classifier/keyboard supplies task reward; PC2's training_ready
         # may be false solely because no task outcome hook is installed there.
         self._last_exclusion = None
+        sensor_check = event.get("post_sensor_check")
         for excluded, reason in (
             (before is None or after is None, "missing_pre_or_post_observation"),
             (event.get("source") not in ("POLICY", "HUMAN"), "hold_or_non_motion_source"),
             (event.get("submission_status") != "rpc_returned", "submission_not_acknowledged"),
             (event.get("pre_observation_valid") is not True, "invalid_pre_observation"),
             (event.get("action_label_kind") != "commanded_not_measured", "missing_command_label"),
+            (not isinstance(sensor_check, dict)
+             or sensor_check.get("protocol") != "native_and_sdk_after_submit_v1"
+             or sensor_check.get("valid") is not True,
+             "post_sensor_timestamps_unverified_or_stale"),
         ):
             if excluded:
                 self._last_exclusion = reason
@@ -505,9 +624,11 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         delta = np.r_[target[:3] - pose[:3],
                       (Rotation.from_euler("xyz", target[3:6]) * rotation.inv()).as_rotvec()]
         # Re-encode the actual submitted target at its actual pre-observation.
-        # Prediction raw_action belongs to an older inference observation.
+        # HUMAN rows use it as their label; POLICY rows keep it as a diagnostic
+        # and are labelled with the sampled action at the inference observation.
         normalized = np.r_[rotation.inv().apply(delta[:3]), rotation.inv().apply(delta[3:])] / scale
-        if np.any(np.abs(normalized) > 1 + 2e-5):
+        outside_box = bool(np.any(np.abs(normalized) > 1 + 2e-5))
+        if outside_box and event["source"] == "HUMAN":
             self._last_exclusion = "executed_target_outside_normalized_action_box"
             return None  # A delayed target outside the SAC action box cannot be silently clipped.
         label = np.asarray(event.get("learning_action"), dtype=float)
@@ -529,6 +650,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
             "episode_id", "control_epoch", "command_id", "control_step", "request_id", "chunk_id",
             "chunk_index", "policy_version", "obs_id", "next_obs_id", "dt", "command_duration_until_next_submit_s",
             "submission_status", "adoption_status", "source",
+            "post_sensor_check",
         )}
         info.update(replay_schema=RTC_REPLAY_SCHEMA, replay_observation_delay_steps=0,
                     action_reference_pose=source_pose.copy(), learning_action=label.astype(np.float32),
@@ -546,7 +668,22 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
             if hil_action.shape not in ((6,), (7,)) or not np.isfinite(hil_action).all():
                 raise ValueError("RTC hil_action must contain six/seven finite normalized values")
             info["hil_action"] = np.clip(hil_action, -1, 1).astype(np.float32)
-        return before, after, float(event.get("reward", 0)), bool(event.get("terminated", False)), bool(event.get("truncated", False)), info
+        observation, replay_action = before, action.copy()
+        if event["source"] == "POLICY":
+            with self._cv:
+                decision = self._decisions.get(event.get("request_id"))
+                if decision is None or decision["identity"] != (event["episode_id"], event["control_epoch"]):
+                    self._last_exclusion = "missing_decision_observation"
+                    return None
+                observation, replay_action = decision["wire"], decision["action"].copy()
+                collected = decision["obs_collected_time"]
+                if isinstance(collected, (int, float)) and np.isfinite(collected):
+                    info["decision_to_send_s"] = float(event["send_time"]) - float(collected)
+                    self._decision_latency.append(info["decision_to_send_s"])
+            info.update(executed_action_outside_box=outside_box, decision_wire_clip=decision["wire_clip"])
+        info["replay_action"] = replay_action
+        return (observation, after, float(event.get("reward", 0)), bool(event.get("terminated", False)),
+                bool(event.get("truncated", False)), info)
 
     def _handle_connection(self, ws):
         # Feedback and inference have independent sockets. Opening feedback
@@ -612,6 +749,9 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
 
     def reset(self, **kwargs):
         self.pause_policy()
+        decisions = self._decision_diagnostics()
+        if decisions.get("requests"):
+            print(f"[DROID RTC] Policy decisions so far: {decisions}", flush=True)
         with self._cv:
             while self._latest_wire is None and not self._stop.is_set():
                 self._cv.wait(.1)
@@ -665,6 +805,8 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                 return copy.deepcopy(self._current_obs), 0, False, False, {"transition_valid": False, "succeed": False,
                     "transition_invalid_reason": "awaiting_executed_command", "eef_control_protocol": EEF_CONTROL_PROTOCOL,
                     "rtc_feedback": self._feedback_diagnostics()}
+            # observation: what the action was chosen from (POLICY: its inference
+            # request; HUMAN: the pre-observation). after: the next such observation.
             before, after, reward, done, truncated, info = self._transitions.get_nowait()
         info["replay_observations"] = self.format_observation(self._model_obs(before))
         self._current_obs = self._model_obs(after)

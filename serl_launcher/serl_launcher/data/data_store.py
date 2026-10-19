@@ -46,12 +46,14 @@ class ReplayBufferDataStore(ReplayBuffer, DataStoreBase):
         ReplayBuffer.__init__(self, observation_space, action_space, capacity)
         DataStoreBase.__init__(self, capacity)
         self._lock = Lock()  # 线程安全锁
+        self.num_inserted = 0  # 累计插入数，不受 capacity 截断（len() 满后不再增长）
 
     # ensure thread safety
     def insert(self, *args, **kwargs):
         """Thread-safe insert：将一个 transition 写入缓冲区（互斥锁保护）。"""
         with self._lock:
             super(ReplayBufferDataStore, self).insert(*args, **kwargs)
+            self.num_inserted += 1
 
     # ensure thread safety
     def sample(self, *args, **kwargs):
@@ -94,6 +96,7 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
         )
         DataStoreBase.__init__(self, capacity)
         self._lock = Lock()  # 线程安全锁
+        self.num_inserted = 0  # 累计插入数，不受 capacity 截断（len() 满后不再增长）
 
     # ensure thread safety
     def insert(self, *args, **kwargs):
@@ -103,6 +106,7 @@ class MemoryEfficientReplayBufferDataStore(MemoryEfficientReplayBuffer, DataStor
         """
         with self._lock:
             super(MemoryEfficientReplayBufferDataStore, self).insert(*args, **kwargs)
+            self.num_inserted += 1
 
     # ensure thread safety
     def sample(self, *args, **kwargs):
@@ -136,10 +140,13 @@ class ExplicitNextImageReplayBufferDataStore(ExplicitNextImageReplayBuffer, Data
         )
         DataStoreBase.__init__(self, capacity)
         self._lock = Lock()
+        self.num_inserted = 0  # Monotonic; len() stops growing at capacity.
 
     def insert(self, *args, **kwargs):
         with self._lock:
-            return super().insert(*args, **kwargs)
+            result = super().insert(*args, **kwargs)
+            self.num_inserted += 1
+            return result
 
     def sample(self, *args, **kwargs):
         with self._lock:

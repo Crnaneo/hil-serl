@@ -93,8 +93,11 @@ class TrainConfig(DefaultTrainingConfig):
     proprio_keys = ["tcp_pose", "tcp_vel", "tcp_force", "tcp_torque", "gripper_pose"]
     # state dim: pose 6 + measured twist 6 + force 3 + torque 3 + gripper 1 = 19
 
+    # 200 步 episode 的稀疏奖励：0.97^200≈0.002 几乎传不回起点，0.99^200≈0.13。
+    # 只在本任务覆盖，DefaultTrainingConfig 保持原版 0.97。
+    discount = 0.99
     buffer_period = 200        # 落盘频率（调小以减少崩溃/重启时的数据丢失）
-    checkpoint_period = 1000   # 检查点存储频率：到点只挂起，实际落盘推迟到下一次人工复位窗口
+    checkpoint_period = 1000   # 检查点存储频率（到点立即保存）
     steps_per_update = 50      # 多少步执行一次更新
     encoder_type = "resnet-pretrained"
     setup_mode = "single-arm-learned-gripper"

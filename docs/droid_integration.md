@@ -119,8 +119,23 @@ accepted command, with real `dt` and command-duration metadata saved; this is
 not a new delay-aware or variable-duration critic.
 
 RTC disables the old two-frame request pairing and always uses explicit next
-images. Saved data has `replay_schema=rtc_executed_command_v1`; loading old
+images. Saved data has `replay_schema=rtc_decision_command_v2`; loading old
 one/two-frame demo files, caches, or buffers into RTC training fails explicitly.
+
+POLICY rows follow synchronous HIL-SERL: `(inference observation, sampled
+action, next decision observation)`. The adapter caches each request's
+observation and sampled action (`info.replay_action`, inside the policy box but
+before base-frame rotation and workspace clipping) and pairs it with the
+executed command by `request_id`. A row waits for its successor command
+(`next_command_id`): a POLICY successor supplies its inference observation as
+`next_observations`; a HUMAN/HOLD successor, a lost successor event or a
+terminal row uses the next pre-observation (`info.replay_next_observation`
+records which). POLICY rows whose inference is no longer cached are excluded as
+`missing_decision_observation`. The re-encoded executed command stays in
+`info.executed_policy_action` for diagnostics only. HUMAN rows keep their v1
+meaning, so v1 rows with `source=HUMAN` (existing demos) still load; v1 POLICY
+rows are rejected. `rtc_feedback.decisions` reports how often the wire action
+was clipped, missing `tcp_vel`, and the decision-to-send latency.
 Each row saves `execution_action_scale` and matching policy/wire scale metadata.
 Demo/cache/learner loading validates the stored scale and normalized action box,
 without comparing against the fake learner environment's fallback scale.
@@ -553,8 +568,7 @@ HIL 采样后即使主臂在推理期间继续移动，也不能重算当前步�
 独立决定两帧后的状态。断连、跳步、无效请求及 episode 边界会丢弃
 无法凑齐两帧的尾部样本。
 
-`HIL_ALIGN_ACTION_DELAY=1` 与 v3 明确不兼容：适配器识别新协议时拒绝，
-actor 也有启动检查。必须使用默认的 `0`，禁止再次平移自主动作。
+旧的 `HIL_ALIGN_ACTION_DELAY` 一拍动作平移实验已删除，自主动作不再二次平移。
 人工动作不施加旧 1.6 增益；`HIL_INTERVENTION_ACTION_GAIN` 不再读取。
 
 #### 旧客户端兼容

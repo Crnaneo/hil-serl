@@ -1,10 +1,8 @@
 """Contract tests for fixed obs_t targets and same-step replay labels."""
 
-import os
 import queue
 import time
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -275,11 +273,6 @@ class DroidAbsoluteProtocolTest(unittest.TestCase):
                 obs["observation/action_step"] = step
                 with self.assertRaisesRegex(ValueError, "action_step"):
                     self._env(obs)
-
-    def test_new_protocol_rejects_legacy_extra_delay(self):
-        with patch.dict(os.environ, {"HIL_ALIGN_ACTION_DELAY": "1"}):
-            with self.assertRaisesRegex(ValueError, "HIL_ALIGN_ACTION_DELAY=1"):
-                self._env(_v2_obs())
 
     def test_preview_never_enters_replay(self):
         for hil in (False, True):
