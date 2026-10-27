@@ -65,7 +65,10 @@ from serl_launcher.data.data_store import (
 
 from experiments.mappings import CONFIG_MAPPING
 from experiments.demo.droid_env import EEF_CONTROL_PROTOCOL, require_replay_action_scale
+from experiments.demo.held_transition import HeldTransitionWriter
 from experiments.demo.two_frame_replay import TwoFrameReplay
+from experiments.demo.episode_metadata import MASK_SEMANTICS_VERSION
+from experiments.demo.run_records import ReplayChunkWriter, EpisodeJournal, load_evaluation_plan
 
 FLAGS = flags.FLAGS
 
@@ -77,8 +80,16 @@ flags.DEFINE_boolean("actor", False, "Whether this is an actor.")     # Actor �
 flags.DEFINE_string("ip", "localhost", "IP address of the learner.")
 flags.DEFINE_multi_string("demo_path", None, "Path to the demo data.")
 flags.DEFINE_string("checkpoint_path", None, "Path to save checkpoints.")
+flags.DEFINE_integer(
+    "pretrain_steps", 0,
+    "Learner gradient steps allowed on already-loaded data before the "
+    "per-transition throttle applies (warm-up for fresh networks).",
+)
 flags.DEFINE_integer("eval_checkpoint_step", 0, "Step to evaluate the checkpoint.")
 flags.DEFINE_integer("eval_n_trajs", 0, "Number of trajectories to evaluate.")
+flags.DEFINE_string("eval_plan", None, "JSON plan of fixed layout trial IDs and placement instructions.")
+flags.DEFINE_boolean("eval_deterministic", False, "Evaluate arm policy mode instead of sampling; recorded in results.")
+flags.DEFINE_string("episode_records_dir", "episode_records", "Durable episode and evaluation JSONL records.")
 flags.DEFINE_boolean("save_video", False, "Save video.")
 flags.DEFINE_boolean("action_diagnostics", True, "Record per-step action/distribution diagnostics.")
 flags.DEFINE_string("action_diagnostics_dir", "timing_logs", "Action JSONL output directory.")
@@ -398,80 +409,124 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
     if action_log is not None and action_log.file is not None:
         print_yellow(f"[ACTOR] 动作诊断写入 {action_log.path}")
 
-    if FLAGS.eval_checkpoint_step:#评估模式
+    wrapper = env
+    classifier_version = "unavailable"
+    while wrapper is not None:
+        if "classifier_version" in vars(wrapper):
+            classifier_version = wrapper.classifier_version
+            break
+        wrapper = vars(wrapper).get("env")
+    journal = EpisodeJournal(FLAGS.episode_records_dir, {
+        "mode": "evaluation" if FLAGS.eval_checkpoint_step else "training",
+        "checkpoint_path": FLAGS.checkpoint_path,
+        "checkpoint": (f"checkpoint_{FLAGS.eval_checkpoint_step}" if FLAGS.eval_checkpoint_step else
+                       checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path))
+                       if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path) else None),
+        "seed": FLAGS.seed, "max_episode_length": int(getattr(env.unwrapped, "max_episode_length", 0)),
+        "mask_semantics_version": MASK_SEMANTICS_VERSION if FLAGS.exp_name == "demo" else "experiment_default",
+        "classifier_version": classifier_version, "discount": config.discount,
+        "eval_deterministic": FLAGS.eval_deterministic if FLAGS.eval_checkpoint_step else None,
+    })
+    print_yellow(f"[ACTOR] 回合记录写入 {journal.path}")
+
+    if FLAGS.eval_checkpoint_step:
         success_counter = 0
         time_list = []
         action_log_step = 0
-
-        ckpt = checkpoints.restore_checkpoint(
-            os.path.abspath(FLAGS.checkpoint_path),
-            agent.state,
-            step=FLAGS.eval_checkpoint_step,
+        active_trial = None
+        eval_video = EpisodeVideoRecorder(
+            image_keys=config.image_keys, out_dir=FLAGS.episode_video_dir,
+            fps=getattr(env.unwrapped, "hz", 10), scale=FLAGS.episode_video_scale,
+            enabled=FLAGS.episode_video,
         )
-        agent = agent.replace(state=ckpt)
-
-        if rtc:
-            rtc_rng = [sampling_rng]
-            def rtc_eval_policy(policy_obs):
-                rtc_rng[0], key = jax.random.split(rtc_rng[0])
-                actions, _ = sample_policy_actions(agent, policy_obs, seed=key, deterministic=False, diagnostics=False)
-                return actions, f"checkpoint:{FLAGS.eval_checkpoint_step}"
-            env.unwrapped.set_policy(rtc_eval_policy)
-
-        for episode in range(FLAGS.eval_n_trajs):
-            obs, _ = env.reset()
-            done = False
-            start_time = time.time()
-            while not done:
-                if rtc:
-                    actions, distribution = np.zeros(7, dtype=np.float32), None
-                else:
-                    sampling_rng, key = jax.random.split(sampling_rng)
+        try:
+            trials = load_evaluation_plan(FLAGS.eval_plan, FLAGS.eval_n_trajs)
+            journal.write("evaluation_plan", trials=trials)
+            ckpt = checkpoints.restore_checkpoint(
+                os.path.abspath(FLAGS.checkpoint_path), agent.state, step=FLAGS.eval_checkpoint_step,
+            )
+            agent = agent.replace(state=ckpt)
+            if rtc:
+                rtc_rng = [sampling_rng]
+                def rtc_eval_policy(policy_obs):
+                    rtc_rng[0], key = jax.random.split(rtc_rng[0])
                     actions, distribution = sample_policy_actions(
-                        agent, obs, seed=key, deterministic=False,
+                        agent, policy_obs, seed=key, deterministic=FLAGS.eval_deterministic,
                         diagnostics=action_log is not None,
                     )
-                sampled_action = actions.copy()
-                if learned_single_gripper:
-                    actions = _discretize_single_gripper_action(
-                        actions, deadband=gripper_deadband
-                    )
+                    return actions, f"checkpoint:{FLAGS.eval_checkpoint_step}", distribution
+                env.unwrapped.set_policy(rtc_eval_policy)
 
-                submitted_action = actions.copy()
-                next_obs, reward, done, truncated, info = env.step(actions)
-                done = bool(done or truncated)
+            for episode, trial in enumerate(trials):
+                active_trial = trial
+                print_yellow(f"[评估 {trial['trial_id']}] {trial['layout_id']}: {trial['placement']}")
+                # A fixed-layout plan also requires confirmation before the first trial.
+                obs, _ = env.reset(**({"options": {"confirm_reset": True}} if FLAGS.eval_plan else {}))
+                eval_video.add(obs)
+                done = False
+                valid_steps = intervention_steps = 0
+                start_time = time.time()
+                while not done:
+                    if rtc:
+                        actions, distribution = np.zeros(7, dtype=np.float32), None
+                    else:
+                        sampling_rng, key = jax.random.split(sampling_rng)
+                        actions, distribution = sample_policy_actions(
+                            agent, obs, seed=key, deterministic=FLAGS.eval_deterministic,
+                            diagnostics=action_log is not None,
+                        )
+                    sampled_action = np.asarray(actions).copy()
+                    if learned_single_gripper:
+                        actions = _discretize_single_gripper_action(actions, deadband=gripper_deadband)
+                    submitted_action = actions.copy()
+                    next_obs, reward, terminated, truncated, info = env.step(actions)
+                    done = bool(terminated or truncated)
+                    valid = bool(info.get("transition_valid", True))
+                    intervened = valid and ("intervene_action" in info or info.get("hil_action_valid", False))
+                    valid_steps += int(valid)
+                    intervention_steps += int(intervened)
+                    if action_log is not None:
+                        action_log.write(
+                            step=action_log_step, policy_version=(info.get("policy_version") if rtc
+                                                                else {"checkpoint": FLAGS.eval_checkpoint_step}),
+                            distribution=info.get("policy_diagnostics") if rtc else distribution,
+                            sampled_action=info.get("replay_action") if rtc else sampled_action,
+                            submitted_action=None if rtc else submitted_action,
+                            executed_action=info.get("intervene_action", info.get("executed_policy_action", actions)),
+                            wire_action=info.get("policy_wire_action"), intervened=intervened,
+                            valid=valid, done=done, source="rtc_feedback" if rtc else "eval", context=info,
+                        )
+                    eval_video.add(next_obs)
+                    action_log_step += 1
+                    obs = next_obs
+                elapsed = time.time() - start_time
+                success = bool(info.get("succeed", reward))
+                journal.episode(info, **trial, recorded_success=success, human_success=None,
+                                intervention_steps=intervention_steps, valid_steps=valid_steps,
+                                autonomous=intervention_steps == 0, elapsed_s=elapsed)
+                active_trial = None
+                video_path = eval_video.save(success)
+                if video_path:
+                    journal.write("video", trial_id=trial["trial_id"], path=video_path)
+                success_counter += int(success)
+                if success:
+                    time_list.append(elapsed)
+                print(f"recorded success: {success_counter}/{episode + 1}; intervention steps: {intervention_steps}")
+            print(f"recorded success rate (includes assisted trials): {success_counter / len(trials):.3f}")
+            if time_list:
+                print(f"successful-trial average time: {np.mean(time_list):.2f}s")
+        finally:
+            try:
+                if rtc:
+                    env.unwrapped.pause_policy()
+                if active_trial is not None:
+                    journal.write("evaluation_aborted", **active_trial)
+            finally:
+                journal.close()
                 if action_log is not None:
-                    action_log.write(
-                        step=action_log_step, policy_version=(info.get("policy_version") if rtc
-                                                            else {"checkpoint": FLAGS.eval_checkpoint_step}),
-                        distribution=distribution, sampled_action=None if rtc else sampled_action,
-                        submitted_action=None if rtc else submitted_action,
-                        executed_action=info.get("intervene_action", info.get("executed_policy_action", actions)),
-                        wire_action=info.get("policy_wire_action"),
-                        intervened="intervene_action" in info,
-                        valid=bool(info.get("transition_valid", True)), done=done,
-                        source="rtc_feedback" if rtc else "eval",
-                    )
-                action_log_step += 1
-                obs = next_obs
+                    action_log.close()
+        return
 
-                if done:
-                    episode_succeeded = bool(info.get("succeed", reward))
-                    if episode_succeeded:
-                        dt = time.time() - start_time
-                        time_list.append(dt)
-                        print(dt)
-
-                    success_counter += int(episode_succeeded)
-                    print(reward)
-                    print(f"{success_counter}/{episode + 1}")
-
-        print(f"success rate: {success_counter / FLAGS.eval_n_trajs}")
-        print(f"average time: {np.mean(time_list)}")
-        if action_log is not None:
-            action_log.close()
-        return  # after done eval, return and exit
-    
     # ---- 可选：从检查点恢复起始步（断点续训）----
     # 依据 checkpoint_path/buffer/transitions_{step}.pkl 的最大 step 推断续训起点。
     # 注意：目录存在但没有 pkl（上次未跑到 buffer_period 就退出）时必须回退到 0，
@@ -548,19 +603,21 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         rtc_rng = [sampling_rng]
         def rtc_policy(policy_obs):
             inference_agent, version = _policy_snapshot[0]
+            diagnostics = None
             if _rtc_actor_step[0] < config.random_steps:
                 actions = env.action_space.sample()
             else:
                 rtc_rng[0], key = jax.random.split(rtc_rng[0])
-                actions, _ = sample_policy_actions(inference_agent, policy_obs, seed=key,
-                                                  deterministic=False, diagnostics=False)
+                actions, diagnostics = sample_policy_actions(inference_agent, policy_obs, seed=key,
+                                                  deterministic=False, diagnostics=action_log is not None)
             if learned_single_gripper:
                 actions = _discretize_single_gripper_action(actions, deadband=gripper_deadband)
-            return actions, version
+            return actions, version, diagnostics
         env.unwrapped.set_policy(rtc_policy)
 
     transitions = []       # 待保存的在线 transition 列表
     demo_transitions = []  # 待保存的人类干预 transition 列表
+    chunk_writer = ReplayChunkWriter(FLAGS.checkpoint_path)
 
     obs, _ = env.reset()
     done = False
@@ -638,7 +695,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         # 所有有效 transition 进 online 缓冲；干预步额外拷贝到 干预/demo 缓冲。
         data_store.insert(tr)
         logged_tr = copy.deepcopy(tr)
-        if info_in.get("replay_schema"):
+        if info_in.get("replay_schema") or info_in.get("mask_semantics_version"):
             logged_tr["infos"] = {key: copy.deepcopy(value) for key, value in info_in.items()
                                   if key != "replay_observations"}
         elif "replay_observation_delay_steps" in info_in:
@@ -653,6 +710,8 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         if to_intvn:
             intvn_data_store.insert(tr)
             demo_transitions.append(copy.deepcopy(logged_tr))
+
+    held_writer = HeldTransitionWriter(_commit_transition)
 
     # ─── 每步分段耗时统计（诊断一轮 200ms 到底花在哪里）───
     # 与 wrapper.py 的 [RATE] 日志互补：
@@ -691,253 +750,266 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
             _timing_log = None
 
     pbar = tqdm.tqdm(range(start_step, config.max_steps), dynamic_ncols=True)
-    for step in pbar:
-        _rtc_actor_step[0] = step
-        timer.tick("total")
-        _t0 = time.time()
-        inference_agent, policy_version = _policy_snapshot[0]
-        distribution = None
-        action_source = "random" if step < config.random_steps else "policy"
+    step = start_step - 1
+    try:
+        for step in pbar:
+            _rtc_actor_step[0] = step
+            timer.tick("total")
+            _t0 = time.time()
+            inference_agent, policy_version = _policy_snapshot[0]
+            distribution = None
+            action_source = "random" if step < config.random_steps else "policy"
 
-        with timer.context("sample_actions"):
-            if rtc:
-                actions = np.zeros(7, dtype=np.float32)
-            elif step < config.random_steps:
-                # 在随机探索阶段，地扩入随机动作
-                actions = env.action_space.sample()#最开始保证随机的均匀性 能随机探索（但实际执行的时候有演示数据 会跳过这里）
-            else:
-                sampling_rng, key = jax.random.split(sampling_rng)
-                # 策略网络采样动作
-                actions, distribution = sample_policy_actions(
-                    inference_agent, obs, seed=key, deterministic=False,
-                    diagnostics=action_log is not None,
-                )
-            sampled_action = np.asarray(actions).copy()
-            if learned_single_gripper:
-                # Hybrid policy already returns {-1,0,1}; doing this explicitly also
-                # makes random exploration and future callers obey the DQN action set.
-                actions = _discretize_single_gripper_action(
-                    actions, deadband=gripper_deadband
-                )
-        _t_infer = time.time()
-        submitted_action = np.asarray(actions).copy()
-
-        # Step environment
-        with timer.context("step_env"):
-
-            next_obs, reward, done, truncated, info = env.step(actions) #在执行更新的时候会检测有没有人类干预
-            _t_env = time.time()
-            #这一步底下具体做了什么 控制链路
-            if "left" in info:
-                info.pop("left")
-            if "right" in info:
-                info.pop("right") #清除spacemouse的多余数据
-
-            transition_valid = bool(info.get("transition_valid", True))
-            replay_obs = info.pop("replay_observations", obs)
-            if _two_frame_replay is not None and info.get("eef_control_protocol") != EEF_CONTROL_PROTOCOL:
-                raise ValueError(
-                    "Two-frame replay requires the DROID v3 EEF control protocol"
-                )
-
-            # DROID 环境用 obs_t.hil_action_valid 判断本步接管，并将
-            # obs_t.hil_action 转成 EEF 系归一化动作；此处直接用于 replay。
-            # 此时已拿到 obs_t+1；两帧 replay 只延后 next_obs，不晚移标签。
-            if transition_valid and "intervene_action" in info:
-                actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
+            with timer.context("sample_actions"):
+                if rtc:
+                    actions = np.zeros(7, dtype=np.float32)
+                elif step < config.random_steps:
+                    # 在随机探索阶段，地扩入随机动作
+                    actions = env.action_space.sample()#最开始保证随机的均匀性 能随机探索（但实际执行的时候有演示数据 会跳过这里）
+                else:
+                    sampling_rng, key = jax.random.split(sampling_rng)
+                    # 策略网络采样动作
+                    actions, distribution = sample_policy_actions(
+                        inference_agent, obs, seed=key, deterministic=False,
+                        diagnostics=action_log is not None,
+                    )
+                sampled_action = np.asarray(actions).copy()
                 if learned_single_gripper:
+                    # Hybrid policy already returns {-1,0,1}; doing this explicitly also
+                    # makes random exploration and future callers obey the DQN action set.
                     actions = _discretize_single_gripper_action(
                         actions, deadband=gripper_deadband
                     )
-                intervention_steps += 1
-                if not already_intervened:
-                    intervention_count += 1
-                already_intervened = True
-            else:
-                # RTC v2: replay_action is the action the policy sampled at the
-                # inference observation stored as this row's obs, like
-                # synchronous HIL-SERL. Base-frame/workspace clipping stays part
-                # of the environment. The legacy adapter only reports the
-                # executed command.
-                replay_action = info.get("replay_action", info.get("executed_policy_action"))
-                if transition_valid and replay_action is not None:
-                    actions = np.asarray(replay_action).copy()
-                already_intervened = False
+            _t_infer = time.time()
+            submitted_action = np.asarray(actions).copy()
 
-            running_return += reward
-            if transition_valid:
-                if _two_frame_replay is not None and info.get("eef_control_protocol") == EEF_CONTROL_PROTOCOL:
-                    completed = _two_frame_replay.push(dict(
-                        observations=obs, actions=np.asarray(actions).copy(),
-                        next_observations=next_obs, rewards=reward,
-                        masks=float(info.get("bootstrap_mask", 1.0 - done)),
-                        dones=bool(done or truncated or info.get("bootstrap_mask") == 0.0),
-                        infos=info.copy(),
-                    ))
-                    if completed is not None:
-                        _commit_transition(
-                            completed["observations"], completed["actions"],
-                            completed["next_observations"], completed["rewards"],
-                            completed["dones"], completed["infos"],
-                            to_intvn=bool(completed["infos"].get("hil_action_valid")),
-                            grasp_penalty_override=completed.get("grasp_penalty"),
-                        )
-                else:
-                    # 默认同帧命令标签路径。
-                    _commit_transition(
-                        replay_obs, actions, next_obs, reward, bool(done or truncated), info,
-                        to_intvn=already_intervened,
+            # Step environment
+            with timer.context("step_env"):
+
+                next_obs, reward, done, truncated, info = env.step(actions) #在执行更新的时候会检测有没有人类干预
+                _t_env = time.time()
+                #这一步底下具体做了什么 控制链路
+                if "left" in info:
+                    info.pop("left")
+                if "right" in info:
+                    info.pop("right") #清除spacemouse的多余数据
+
+                transition_valid = bool(info.get("transition_valid", True))
+                replay_obs = info.pop("replay_observations", obs)
+                if _two_frame_replay is not None and info.get("eef_control_protocol") != EEF_CONTROL_PROTOCOL:
+                    raise ValueError(
+                        "Two-frame replay requires the DROID v3 EEF control protocol"
                     )
-            elif _two_frame_replay is not None:
-                _two_frame_replay.reset()
 
-            action_stats = {}
-            if action_log is not None:
-                action_stats = action_log.write(
-                    step=step, policy_version=(info.get("policy_version") if rtc else {"receive_id": policy_version}),
-                    distribution=distribution, sampled_action=None if rtc else sampled_action,
-                    submitted_action=None if rtc else submitted_action, executed_action=actions,
-                    wire_action=info.get("policy_wire_action"),
-                    intervened=already_intervened, valid=transition_valid,
-                    done=bool(done or truncated), source="rtc_feedback" if rtc else action_source,
-                )
-            _t_buf = time.time()
-            obs = next_obs
-            # 本步视频帧：数据全部取自已在内存的量，不额外读机器人。
-            # actions 是实际存入 replay 的 EEF-frame 动作；前 6 维乘
-            # HIL-SERL scale 后是 EEF 系物理增量。
-            _state_vec = np.asarray(next_obs["state"]).reshape(-1)
-            _wire_action = np.asarray(actions, dtype=np.float64).copy()
-            _step_scale = np.asarray(info.get("execution_action_scale", _act_scale), dtype=np.float64)
-            _wire_action[:6] *= _step_scale[:6]
-            _wire_action[6] = discretize_gripper_command(_wire_action[6])
-            ep_video.add(
-                next_obs,
-                {
-                    "step": getattr(env.unwrapped, "curr_path_length", 0),
-                    "max_step": _max_ep_len,
-                    "tcp_abs": getattr(env.unwrapped, "curr_cartesian_position", None),
-                    # Alphabetical Gym Dict flattening: gripper[0], force[1:4],
-                    # pose[4:10], torque[10:13], reserved velocity[13:19].
-                    "tcp_rel": _state_vec[4:10],
-                    "gripper": float(_state_vec[0]) if _state_vec.size else 0.0,
-                    "action": actions,
-                    "action_real": _wire_action,
-                    "reward": reward,
-                    "ret": running_return,
-                    "intervened": already_intervened,
-                },
-            )
-            _t_vid = time.time()
-            _t_reset = _t_vid  # 未结束 episode 时无复位开销
-            if done or truncated:#结束的收尾
-                _ep_success = bool(info.get("succeed", False))
-                info["episode"]["intervention_count"] = intervention_count
-                info["episode"]["intervention_steps"] = intervention_steps
-                # succeed 是 bool，wandb 无法绘曲线；额外发一份 float 以便看成功率
-                info["success"] = float(_ep_success)
-                stats = {"environment": info}  # send stats to the learner to log， 给日志写干预数据
-                client.request("send-stats", stats)
-                # 写出本轮轨迹视频（写盘落在 episode 结尾，不影响稳态控制周期）
-                _vid_path = ep_video.save(_ep_success)
-                if _vid_path:
-                    print_yellow(f"[VIDEO] 已保存本轮轨迹视频 {_vid_path}")
-                pbar.set_description(f"last return: {running_return}")
-                running_return = 0.0#重置参数
-                intervention_count = 0
-                intervention_steps = 0
-                already_intervened = False
-                client.update()
-                # KeyboardSignalWrapper handles Space reset confirmation and
-                # keeps DROID HIL responsive during the manual reset.
-                if _ep_success:
-                    print_green("[任务成功] 请复位后重新按下并释放空格。")
-                elif info.get("mark", 0) == 1:
-                    print_red("[强制失败 (Shift)] 请复位后重新按下并释放空格。")
+                # DROID 环境用 obs_t.hil_action_valid 判断本步接管，并将
+                # obs_t.hil_action 转成 EEF 系归一化动作；此处直接用于 replay。
+                # 此时已拿到 obs_t+1；两帧 replay 只延后 next_obs，不晚移标签。
+                if transition_valid and "intervene_action" in info:
+                    actions = info.pop("intervene_action")  # 用人类动作覆盖智能体动作
+                    if learned_single_gripper:
+                        actions = _discretize_single_gripper_action(
+                            actions, deadband=gripper_deadband
+                        )
+                    intervention_steps += 1
+                    if not already_intervened:
+                        intervention_count += 1
+                    already_intervened = True
                 else:
-                    print_red("[Episode 结束] 请复位后重新按下并释放空格。")
-                obs, _ = env.reset()
-                if _two_frame_replay is not None:
+                    # RTC v2: replay_action is the action the policy sampled at the
+                    # inference observation stored as this row's obs, like
+                    # synchronous HIL-SERL. Base-frame/workspace clipping stays part
+                    # of the environment. The legacy adapter only reports the
+                    # executed command.
+                    replay_action = info.get("replay_action", info.get("executed_policy_action"))
+                    if transition_valid and replay_action is not None:
+                        actions = np.asarray(replay_action).copy()
+                    already_intervened = False
+
+                running_return += reward
+                if transition_valid:
+                    if _two_frame_replay is not None and info.get("eef_control_protocol") == EEF_CONTROL_PROTOCOL:
+                        completed = _two_frame_replay.push(dict(
+                            observations=obs, actions=np.asarray(actions).copy(),
+                            next_observations=next_obs, rewards=reward,
+                            masks=float(info.get("bootstrap_mask", 1.0 - done)),
+                            dones=bool(done or truncated or info.get("bootstrap_mask") == 0.0),
+                            infos=info.copy(),
+                        ))
+                        if completed is not None:
+                            _commit_transition(
+                                completed["observations"], completed["actions"],
+                                completed["next_observations"], completed["rewards"],
+                                completed["dones"], completed["infos"],
+                                to_intvn=bool(completed["infos"].get("hil_action_valid")),
+                                grasp_penalty_override=completed.get("grasp_penalty"),
+                            )
+                    else:
+                        # 默认同帧命令标签路径。延后一步写入，本轮在空步上结束时
+                        # 改由这一行承载终止（HeldTransitionWriter）。
+                        held_writer.valid(
+                            replay_obs, actions, next_obs, reward, bool(done or truncated), info,
+                            already_intervened,
+                        )
+                elif _two_frame_replay is not None:
                     _two_frame_replay.reset()
-                ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
-                _t_reset = time.time()
+                elif done or truncated:
+                    held_writer.empty_end(reward, bool(done), info)
 
-        if (
-            step > 0
-            and config.buffer_period > 0
-            and step % config.buffer_period == 0
-            and FLAGS.checkpoint_path is not None  # 未传 --checkpoint_path 时跳过落盘，避免崩溃
-        ):#给缓冲区写数据
-            # dump to pickle file
-            buffer_path = os.path.join(FLAGS.checkpoint_path, "buffer")
-            demo_buffer_path = os.path.join(FLAGS.checkpoint_path, "demo_buffer")
-            if not os.path.exists(buffer_path):
-                os.makedirs(buffer_path)
-            if not os.path.exists(demo_buffer_path):
-                os.makedirs(demo_buffer_path)
-            with open(os.path.join(buffer_path, f"transitions_{step}.pkl"), "wb") as f:
-                pkl.dump(transitions, f)
-                transitions = []
-            with open(
-                os.path.join(demo_buffer_path, f"transitions_{step}.pkl"), "wb"
-            ) as f:
-                pkl.dump(demo_transitions, f)
-                demo_transitions = []
-
-        timer.tock("total")
-
-        # ─── 分段耗时汇总：每 ACTOR_TIMING_INTERVAL 步打印一次区间均值 ───
-        _t_end = time.time()
-        _d_infer = _t_infer - _t0
-        _d_env = _t_env - _t_infer
-        _d_buf = _t_buf - _t_env
-        _d_video = _t_vid - _t_buf
-        _d_reset = _t_reset - _t_vid
-        _d_dump = _t_end - _t_reset
-        _d_total = _t_end - _t0
-        _seg_acc["infer"] += _d_infer
-        _seg_acc["env_step"] += _d_env
-        _seg_acc["buffer"] += _d_buf
-        _seg_acc["video"] += _d_video
-        _seg_acc["reset_wait"] += _d_reset
-        _seg_acc["dump"] += _d_dump
-        _seg_acc["total"] += _d_total
-        _seg_n[0] += 1
-        if _timing_log is not None:
-            try:
-                _timing_log.write(
-                    f"{_t_end:.3f},{step},{_d_total * 1000:.2f},"
-                    f"{_d_infer * 1000:.2f},{_d_env * 1000:.2f},"
-                    f"{_d_buf * 1000:.2f},{_d_video * 1000:.2f},"
-                    f"{_d_reset * 1000:.2f},{_d_dump * 1000:.2f}\n"
+                action_stats = {}
+                if action_log is not None:
+                    action_stats = action_log.write(
+                        step=step, policy_version=(info.get("policy_version") if rtc else {"receive_id": policy_version}),
+                        distribution=info.get("policy_diagnostics") if rtc else distribution,
+                        sampled_action=info.get("replay_action") if rtc else sampled_action,
+                        submitted_action=None if rtc else submitted_action, executed_action=actions,
+                        wire_action=info.get("policy_wire_action"),
+                        intervened=already_intervened, valid=transition_valid,
+                        done=bool(done or truncated), source="rtc_feedback" if rtc else action_source,
+                        context=info,
+                    )
+                _t_buf = time.time()
+                obs = next_obs
+                # 本步视频帧：数据全部取自已在内存的量，不额外读机器人。
+                # actions 是实际存入 replay 的 EEF-frame 动作；前 6 维乘
+                # HIL-SERL scale 后是 EEF 系物理增量。
+                _state_vec = np.asarray(next_obs["state"]).reshape(-1)
+                _wire_action = np.asarray(actions, dtype=np.float64).copy()
+                _step_scale = np.asarray(info.get("execution_action_scale", _act_scale), dtype=np.float64)
+                _wire_action[:6] *= _step_scale[:6]
+                _wire_action[6] = discretize_gripper_command(_wire_action[6])
+                ep_video.add(
+                    next_obs,
+                    {
+                        "step": getattr(env.unwrapped, "curr_path_length", 0),
+                        "max_step": _max_ep_len,
+                        "tcp_abs": getattr(env.unwrapped, "curr_cartesian_position", None),
+                        # Alphabetical Gym Dict flattening: gripper[0], force[1:4],
+                        # pose[4:10], torque[10:13], reserved velocity[13:19].
+                        "tcp_rel": _state_vec[4:10],
+                        "gripper": float(_state_vec[0]) if _state_vec.size else 0.0,
+                        "action": actions,
+                        "action_real": _wire_action,
+                        "reward": reward,
+                        "ret": running_return,
+                        "intervened": already_intervened,
+                    },
                 )
-            except Exception:
-                pass  # 日志写入失败不影响训练
-        if ACTOR_TIMING_INTERVAL > 0 and _seg_n[0] >= ACTOR_TIMING_INTERVAL:
-            n = _seg_n[0]
-            avg = {k: v / n * 1000.0 for k, v in _seg_acc.items()}  # 转毫秒
-            # 稳态周期：排除 episode 结尾的人工复位与落盘尖峰
-            steady = avg["infer"] + avg["env_step"] + avg["buffer"] + avg["video"]
-            print_yellow(
-                f"[ACTOR] 近 {n} 步均值 total={avg['total']:.1f}ms | "
-                f"infer={avg['infer']:.1f} env_step={avg['env_step']:.1f} "
-                f"buffer={avg['buffer']:.1f} video={avg['video']:.1f} "
-                f"reset_wait={avg['reset_wait']:.1f} "
-                f"dump={avg['dump']:.1f} | 稳态(不含复位/落盘)={steady:.1f}ms "
-                f"→ {1000.0 / max(steady, 1e-6):.2f}Hz"
-            )
-            for k in _seg_acc:
-                _seg_acc[k] = 0.0
-            _seg_n[0] = 0
+                _t_vid = time.time()
+                _t_reset = _t_vid  # 未结束 episode 时无复位开销
+                if done or truncated:#结束的收尾
+                    # Persist before reset, video encoding or network logging can block/fail.
+                    chunk_writer.flush(step, transitions, demo_transitions)
+                    _ep_success = bool(info.get("succeed", False))
+                    journal.episode(info, actor_step=step, intervention_steps=intervention_steps,
+                                    intervention_count=intervention_count, recorded_success=_ep_success)
+                    info["episode"]["intervention_count"] = intervention_count
+                    info["episode"]["intervention_steps"] = intervention_steps
+                    # succeed 是 bool，wandb 无法绘曲线；额外发一份 float 以便看成功率
+                    info["success"] = float(_ep_success)
+                    stats = {"environment": info}  # send stats to the learner to log， 给日志写干预数据
+                    client.request("send-stats", stats)
+                    # 写出本轮轨迹视频（写盘落在 episode 结尾，不影响稳态控制周期）
+                    _vid_path = ep_video.save(_ep_success)
+                    if _vid_path:
+                        print_yellow(f"[VIDEO] 已保存本轮轨迹视频 {_vid_path}")
+                    pbar.set_description(f"last return: {running_return}")
+                    running_return = 0.0#重置参数
+                    intervention_count = 0
+                    intervention_steps = 0
+                    already_intervened = False
+                    client.update()
+                    # KeyboardSignalWrapper handles Space reset confirmation and
+                    # keeps DROID HIL responsive during the manual reset.
+                    if _ep_success:
+                        print_green("[任务成功] 请复位后重新按下并释放空格。")
+                    elif info.get("mark", 0) == 1:
+                        print_red("[任务失败 (f/Shift)] 请复位后重新按下并释放空格。")
+                    elif info.get("termination_reason") == "operator_stop":
+                        print_yellow("[提前停止 (t，mask=1)] 请复位后重新按下并释放空格。")
+                    else:
+                        print_red("[Episode 结束] 请复位后重新按下并释放空格。")
+                    obs, _ = env.reset()
+                    if _two_frame_replay is not None:
+                        _two_frame_replay.reset()
+                    ep_video.add(obs)  # 下一 episode 的起始帧（无 meta）
+                    _t_reset = time.time()
 
-        if step % config.log_period == 0:
-            stats = {"timer": timer.get_average_times()}
-            if action_stats:
-                stats["action_diagnostics"] = action_stats
-            client.request("send-stats", stats)
+            if (
+                step > 0
+                and config.buffer_period > 0
+                and step % config.buffer_period == 0
+                and FLAGS.checkpoint_path is not None  # 未传 --checkpoint_path 时跳过落盘，避免崩溃
+            ):#给缓冲区写数据
+                chunk_writer.flush(step, transitions, demo_transitions)
 
-    if action_log is not None:
-        action_log.close()
+            timer.tock("total")
+
+            # ─── 分段耗时汇总：每 ACTOR_TIMING_INTERVAL 步打印一次区间均值 ───
+            _t_end = time.time()
+            _d_infer = _t_infer - _t0
+            _d_env = _t_env - _t_infer
+            _d_buf = _t_buf - _t_env
+            _d_video = _t_vid - _t_buf
+            _d_reset = _t_reset - _t_vid
+            _d_dump = _t_end - _t_reset
+            _d_total = _t_end - _t0
+            _seg_acc["infer"] += _d_infer
+            _seg_acc["env_step"] += _d_env
+            _seg_acc["buffer"] += _d_buf
+            _seg_acc["video"] += _d_video
+            _seg_acc["reset_wait"] += _d_reset
+            _seg_acc["dump"] += _d_dump
+            _seg_acc["total"] += _d_total
+            _seg_n[0] += 1
+            if _timing_log is not None:
+                try:
+                    _timing_log.write(
+                        f"{_t_end:.3f},{step},{_d_total * 1000:.2f},"
+                        f"{_d_infer * 1000:.2f},{_d_env * 1000:.2f},"
+                        f"{_d_buf * 1000:.2f},{_d_video * 1000:.2f},"
+                        f"{_d_reset * 1000:.2f},{_d_dump * 1000:.2f}\n"
+                    )
+                except Exception:
+                    pass  # 日志写入失败不影响训练
+            if ACTOR_TIMING_INTERVAL > 0 and _seg_n[0] >= ACTOR_TIMING_INTERVAL:
+                n = _seg_n[0]
+                avg = {k: v / n * 1000.0 for k, v in _seg_acc.items()}  # 转毫秒
+                # 稳态周期：排除 episode 结尾的人工复位与落盘尖峰
+                steady = avg["infer"] + avg["env_step"] + avg["buffer"] + avg["video"]
+                print_yellow(
+                    f"[ACTOR] 近 {n} 步均值 total={avg['total']:.1f}ms | "
+                    f"infer={avg['infer']:.1f} env_step={avg['env_step']:.1f} "
+                    f"buffer={avg['buffer']:.1f} video={avg['video']:.1f} "
+                    f"reset_wait={avg['reset_wait']:.1f} "
+                    f"dump={avg['dump']:.1f} | 稳态(不含复位/落盘)={steady:.1f}ms "
+                    f"→ {1000.0 / max(steady, 1e-6):.2f}Hz"
+                )
+                for k in _seg_acc:
+                    _seg_acc[k] = 0.0
+                _seg_n[0] = 0
+
+            if step % config.log_period == 0:
+                stats = {"timer": timer.get_average_times()}
+                if action_stats:
+                    stats["action_diagnostics"] = action_stats
+                client.request("send-stats", stats)
+
+    finally:
+        try:
+            try:
+                if rtc:
+                    env.unwrapped.pause_policy()
+            finally:
+                held_writer.flush_pending()
+                chunk_writer.flush(max(step, 0), transitions, demo_transitions)
+                journal.write("segment_end", actor_step=step, reason="actor_exit")
+        finally:
+            journal.close()
+            if action_log is not None:
+                action_log.close()
+            if _timing_log is not None:
+                _timing_log.close()
+
 
 
 ##############################################################################
@@ -961,12 +1033,9 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
       demo_buffer: 【人类干预缓冲区】存储人类示范和干预 transition
       wandb_logger: WandB 日志记录器
     """
-    start_step = (
-        int(os.path.basename(checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path)))[11:])
-        + 1
-        if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path)
-        else 0
-    )
+    _latest = (checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path))
+               if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path) else None)
+    start_step = int(os.path.basename(_latest)[11:]) + 1 if _latest else 0
     step = start_step
 
     # ─── 大/小检查点策略 ───
@@ -1124,7 +1193,7 @@ def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
     ):
         # ─── 数据节流：梯度步不得超过 (新增 online 数据量 × GRAD_STEPS_PER_ENV_STEP) ───
         _throttle_start = None
-        while THROTTLE_ENABLED and (step - start_step) > (
+        while THROTTLE_ENABLED and (step - start_step) > FLAGS.pretrain_steps + (
             GRAD_STEPS_PER_ENV_STEP
             * max(replay_buffer.num_inserted - online_inserts_at_start, 1)
         ):
@@ -1262,6 +1331,9 @@ def main(_):
             image_keys=config.image_keys,
             encoder_type=config.encoder_type,
             discount=config.discount,
+            critic_ensemble_size=getattr(config, "critic_ensemble_size", 2),
+            critic_subsample_size=getattr(config, "critic_subsample_size", None),
+            target_q_max=getattr(config, "target_q_max", None),
         )
         include_grasp_penalty = True
     elif config.setup_mode == 'dual-arm-learned-gripper':
@@ -1285,7 +1357,13 @@ def main(_):
         jax.tree_map(jnp.array, agent), sharding.replicate()
     )
 
-    if FLAGS.checkpoint_path is not None and os.path.exists(FLAGS.checkpoint_path):
+    if (FLAGS.checkpoint_path is not None and os.path.exists(FLAGS.checkpoint_path)
+            and checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path)) is None):
+        # Data (buffer/demo_buffer) without network checkpoints: fresh networks
+        # trained on the saved transitions (see --pretrain_steps).
+        print_yellow(f"{FLAGS.checkpoint_path} has no network checkpoint: starting fresh networks on its saved data.")
+    elif (FLAGS.checkpoint_path is not None and os.path.exists(FLAGS.checkpoint_path)
+          and not FLAGS.eval_checkpoint_step):
         input("Checkpoint path already exists. Press Enter to resume training.")
         ckpt = checkpoints.restore_checkpoint(
             os.path.abspath(FLAGS.checkpoint_path),
@@ -1433,13 +1511,18 @@ def main(_):
 
         # actor loop
         print_yellow("starting actor loop")
-        actor(
-            agent,
-            data_store,
-            intvn_data_store,
-            env,
-            sampling_rng,
-        )
+        try:
+            actor(
+                agent,
+                data_store,
+                intvn_data_store,
+                env,
+                sampling_rng,
+            )
+        finally:
+            # RTC inference and keyboard listeners outlive a crashed Gym loop
+            # unless explicitly closed.
+            env.close()
 
     else:
         raise NotImplementedError("Must be either a learner or an actor")

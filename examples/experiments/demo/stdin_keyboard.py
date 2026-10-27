@@ -6,6 +6,7 @@
 
     空格   -> Key.space   成功 / 复位确认
     f / F  -> Key.shift   强制失败（替代左右 Shift，SSH 终端敲不出裸 Shift）
+    t / T  -> KeyCode     提前停止采集（由 KeyboardSignalWrapper 保留 bootstrap）
     Esc    -> Key.esc     评估模式重置（train_hgdagger）
     其他可见字符 -> KeyCode(char)，如 1/2 暂停、恢复采集
 

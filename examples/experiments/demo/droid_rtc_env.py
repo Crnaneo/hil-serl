@@ -31,6 +31,19 @@ RTC_INITIALIZATION_PROTOCOL = "droid_rtc_initialize_v1"
 RTC_REPLAY_SCHEMA = "rtc_decision_command_v2"
 RTC_LEGACY_REPLAY_SCHEMA = "rtc_executed_command_v1"
 RTC_DECISION_CACHE_SIZE = 64
+# PC2 post-observation sensor checks accepted for replay. v2 (2026-10-20)
+# tolerates a camera frame up to one frame period before the submit; v1 rows
+# (strictly after submit) are still valid.
+RTC_REPLAY_SENSOR_CHECK = "native_after_submit_sdk_within_frame_v2"
+RTC_ACCEPTED_SENSOR_CHECKS = ("native_and_sdk_after_submit_v1", RTC_REPLAY_SENSOR_CHECK)
+# Largest |sent_target delta| / scale accepted when DROID's Euler pose bounds
+# made it box-clip the learning_action (seen up to 1.018 on 2026-10-20).
+RTC_LABEL_BOX_OVERFLOW_TOLERANCE = 1.05
+# Beyond the tolerance, a consistently labelled row is dropped (the pose was
+# already outside the console's Euler bounds and the clip pulled the target
+# back). Past this cap the target cannot come from such a clip (e.g. limits
+# entered in degrees), so it stays a protocol error.
+RTC_LABEL_BOUND_PULLBACK_LIMIT = 3.0
 # Events the actor consumes. DROID still journals every event locally. Its
 # feedback socket is serial and acknowledged; uploading 40 Hz observations and
 # inference diagnostics saturates it, its bounded queue then skips events, and
@@ -87,9 +100,10 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
 
     rtc_enabled = True
 
-    def __init__(self, fake_env=False, save_video=False, config=None):
+    def __init__(self, fake_env=False, save_video=False, config=None, *, classifier_data_collection=False):
         super().__init__(fake_env=True, save_video=save_video, config=config)
         self.fake_env = bool(fake_env)
+        self.classifier_data_collection = bool(classifier_data_collection)
         self.eef_control_protocol = EEF_CONTROL_PROTOCOL
         self._cv = threading.Condition(threading.RLock())
         self._inference_lock = threading.Lock()
@@ -142,7 +156,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
             rtc_initialization_protocol=RTC_INITIALIZATION_PROTOCOL,
             rtc_feedback_event_types=list(RTC_FEEDBACK_EVENT_TYPES),
             rtc_image_keys=list(self.camera_mapping.values()),
-            rtc_replay_sensor_check="native_and_sdk_after_submit_v1",
+            rtc_replay_sensor_check=RTC_REPLAY_SENSOR_CHECK,
             action_scale_source="client_session",
             policy_eef_delta_scale=self._metadata_action_scale.tolist(),
             policy_translation_delta_scale_m=float(self._metadata_action_scale[0]),
@@ -159,12 +173,12 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         with self._cv:
             self._policy_callback = callback
 
-    def pause_policy(self):
+    def pause_policy(self, *, discard_transitions=True):
         with self._cv:
             self._policy_enabled = False
             self._generation += 1
             self._pending_policy = None
-            while not self._transitions.empty():
+            while discard_transitions and not self._transitions.empty():
                 self._transitions.get_nowait()
 
     def _converter(self, wire):
@@ -337,24 +351,28 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         with self._inference_lock:
             acquired_ns = time.monotonic_ns()
             with self._cv:
-                callback, enabled, generation = self._policy_callback, self._policy_enabled, self._generation
+                callback, enabled, generation = self._policy_callback, (
+                    self._policy_enabled and self._feedback_error is None and not self._stop.is_set()
+                ), self._generation
             converter = self._converter(wire)
             obs = converter._construct_obs(wire)
             model_obs = self.format_observation(obs)
             callback_start_ns = time.monotonic_ns()
             decided = callback is not None and enabled
-            action, version = (callback(model_obs) if decided
-                               else (np.zeros(7, dtype=np.float32), "hold"))
+            result = callback(model_obs) if decided else (np.zeros(7, dtype=np.float32), "hold")
+            action, version = result[:2]
+            diagnostics = result[2] if len(result) == 3 else None
             # Materialize asynchronous device results before stopping the timer.
             action = np.asarray(action)
             callback_end_ns = time.monotonic_ns()
             with self._cv:
-                if not self._policy_enabled or generation != self._generation:
+                if (not self._policy_enabled or generation != self._generation
+                        or self._feedback_error is not None or self._stop.is_set()):
                     decided = False
                     action, version = np.zeros(7, dtype=np.float32), "hold"
             wire_action = self._normalized_wire_action(converter, action)
             if decided:
-                self._record_decision(request, wire, converter, action, wire_action)
+                self._record_decision(request, wire, converter, action, wire_action, diagnostics)
             ended_ns = time.monotonic_ns()
             response = {key: request[key] for key in ("episode_id", "control_epoch", "request_id", "action_dt")}
             response.update(rtc_protocol=RTC_PROTOCOL, delta_reference=RTC_REFERENCE,
@@ -370,7 +388,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                             })
             return response
 
-    def _record_decision(self, request, wire, converter, action, wire_action):
+    def _record_decision(self, request, wire, converter, action, wire_action, diagnostics=None):
         """Keep what the policy saw and sampled until its executed command reports back."""
         # The replay label is the action in the policy's action box. Base-frame
         # rotation and workspace clipping stay part of the environment, as in
@@ -385,6 +403,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                 "identity": (request["episode_id"], request["control_epoch"]),
                 "obs_collected_time": request.get("obs_collected_time"),
                 "wire_clip": clip,
+                "diagnostics": copy.deepcopy(diagnostics),
             }
             self._decisions.move_to_end(request["request_id"])
             while len(self._decisions) > RTC_DECISION_CACHE_SIZE:
@@ -542,11 +561,14 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                 if after is not None and sampled_at is not None:
                     sampled_at += float(event["dt"])
                 self._publish_observation(after if after is not None else before, sampled_at)
-            if event.get("type") in ("transition", "transition_incomplete"):
+            # Image labels do not need an action suitable for SAC replay.
+            # Resolve/validate camera observations above, but leave all action
+            # replay validation and queues to training/demo environments.
+            if not self.classifier_data_collection and event.get("type") in ("transition", "transition_incomplete"):
                 # This command is the successor of any waiting POLICY row.
                 with self._cv:
                     self._resolve_pending_policy(event)
-            if event.get("type") == "transition":
+            if not self.classifier_data_collection and event.get("type") == "transition":
                 sample = self._executed_transition(event, before, after)
                 with self._cv:
                     if (sample is not None and self._policy_enabled
@@ -601,7 +623,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
             (event.get("pre_observation_valid") is not True, "invalid_pre_observation"),
             (event.get("action_label_kind") != "commanded_not_measured", "missing_command_label"),
             (not isinstance(sensor_check, dict)
-             or sensor_check.get("protocol") != "native_and_sdk_after_submit_v1"
+             or sensor_check.get("protocol") not in RTC_ACCEPTED_SENSOR_CHECKS
              or sensor_check.get("valid") is not True,
              "post_sensor_timestamps_unverified_or_stale"),
         ):
@@ -640,8 +662,30 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
             raise ValueError("RTC action_reference_pose must contain six finite values")
         source_delta = np.r_[target[:3] - source_pose[:3],
             (Rotation.from_euler("xyz", target[3:6]) * Rotation.from_euler("xyz", source_pose[3:]).inv()).as_rotvec()]
-        if not np.allclose(label[:6] * scale, source_delta, atol=2e-6, rtol=1e-5):
-            raise ValueError("RTC learning_action does not describe sent_target at action_reference_pose")
+        # DROID's absolute pose bounds clip the target in Euler angles. That can
+        # stretch another rotation-vector component slightly past the action box,
+        # and DROID then sends the box-clipped label. Accept that small overflow;
+        # a larger one means the target is not the labelled command.
+        source_label = source_delta / scale
+        label_box_clipped = bool(np.any(np.abs(source_label) > 1 + 2e-5))
+        label_matches = np.allclose(label[:6] * scale, np.clip(source_label, -1, 1) * scale, atol=2e-6, rtol=1e-5)
+        overflow = np.max(np.abs(source_label))
+        if label_matches and RTC_LABEL_BOX_OVERFLOW_TOLERANCE < overflow <= RTC_LABEL_BOUND_PULLBACK_LIMIT:
+            # 1.114 on 2026-10-20: pitch -0.119 vs console bound -0.087. DROID
+            # labelled it consistently, but the target is not the command, so
+            # drop the row instead of stopping the run.
+            self._last_exclusion = "target_bound_clip_exceeds_action_box"
+            return None
+        if not label_matches or overflow > RTC_LABEL_BOUND_PULLBACK_LIMIT:
+            raise ValueError(
+                "RTC learning_action does not describe sent_target at action_reference_pose "
+                f"(command_id={event.get('command_id')}, source={event.get('source')}, "
+                f"max_normalized_target={overflow:.6g}, "
+                f"max_label_error={np.max(np.abs(label[:6] - np.clip(source_label, -1, 1))):.6g})"
+            )
+        if label_box_clipped:
+            with self._cv:
+                self._decision_stats["label_box_clipped"] += 1
         gripper = label[-1]
         if gripper != 0 and not np.isclose(target[-1], float(gripper == -1), atol=1e-6):
             raise ValueError("RTC signed gripper label disagrees with sent_target")
@@ -681,6 +725,8 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                     info["decision_to_send_s"] = float(event["send_time"]) - float(collected)
                     self._decision_latency.append(info["decision_to_send_s"])
             info.update(executed_action_outside_box=outside_box, decision_wire_clip=decision["wire_clip"])
+            if decision.get("diagnostics") is not None:
+                info["policy_diagnostics"] = copy.deepcopy(decision["diagnostics"])
         info["replay_action"] = replay_action
         return (observation, after, float(event.get("reward", 0)), bool(event.get("terminated", False)),
                 bool(event.get("truncated", False)), info)
@@ -732,15 +778,19 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                       "and waits for a new connection (a new DROID rollout ends it).", flush=True)
         except Exception as error:
             if not self._stop.is_set():
+                # Inference runs independently of Gym. Disable it before any
+                # socket I/O or the actor's main thread can report this error.
+                with self._cv:
+                    self.pause_policy()
+                    if role == "rtc_feedback":
+                        self._feedback_error = error
+                    self._cv.notify_all()
                 try:
                     ws.send(f"RTC service error: {type(error).__name__}: {error}")
                 except Exception:
                     pass
                 if role == "rtc_feedback":
                     print(f"[DROID RTC] Feedback ingress error: {type(error).__name__}: {error}", flush=True)
-                    with self._cv:
-                        self._feedback_error = error
-                        self._cv.notify_all()
         finally:
             with self._cv:
                 self._sockets.discard(ws)
@@ -753,8 +803,11 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         if decisions.get("requests"):
             print(f"[DROID RTC] Policy decisions so far: {decisions}", flush=True)
         with self._cv:
-            while self._latest_wire is None and not self._stop.is_set():
+            while (self._latest_wire is None and not self._stop.is_set()
+                   and self._feedback_error is None):
                 self._cv.wait(.1)
+            if self._feedback_error is not None:
+                raise RuntimeError("RTC feedback ingress failed; restart after repairing the rejected event") from self._feedback_error
             if self._stop.is_set():
                 raise RuntimeError("RTC policy server has been closed")
             wire = self._latest_wire
@@ -784,6 +837,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                 self._cv.wait(remaining)
             if self._feedback_error is not None:
                 error = self._feedback_error
+                self.pause_policy()
                 raise RuntimeError(
                     f"RTC feedback ingress failed: {type(error).__name__}: {error}; retry from PC2 journal"
                 ) from error
@@ -804,6 +858,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
                 self.last_state = wire
                 return copy.deepcopy(self._current_obs), 0, False, False, {"transition_valid": False, "succeed": False,
                     "transition_invalid_reason": "awaiting_executed_command", "eef_control_protocol": EEF_CONTROL_PROTOCOL,
+                    **({"classifier_observation_valid": True} if self.classifier_data_collection else {}),
                     "rtc_feedback": self._feedback_diagnostics()}
             # observation: what the action was chosen from (POLICY: its inference
             # request; HUMAN: the pre-observation). after: the next such observation.
@@ -817,6 +872,7 @@ class DroidRTCServerEnv(DroidPolicyServerEnv):
         return copy.deepcopy(self._current_obs), reward, done, truncated, info
 
     def close(self):
+        self.pause_policy()
         self._stop.set()
         with self._cv:
             sockets = list(self._sockets)

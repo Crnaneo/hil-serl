@@ -48,6 +48,24 @@ def agent_and_batch():
     return agent, batch
 
 
+def eval_actor_namespace(directory, **flags):
+    """Names and flags the actor's evaluation branch needs besides the policy itself."""
+    from unittest.mock import Mock
+    from experiments.demo.episode_metadata import MASK_SEMANTICS_VERSION
+    from experiments.demo.run_records import EpisodeJournal, load_evaluation_plan
+    video = Mock(enabled=False)
+    video.save.return_value = None
+    return dict(
+        EpisodeJournal=EpisodeJournal, MASK_SEMANTICS_VERSION=MASK_SEMANTICS_VERSION,
+        load_evaluation_plan=load_evaluation_plan, EpisodeVideoRecorder=Mock(return_value=video),
+        FLAGS=SimpleNamespace(
+            episode_records_dir=os.path.join(directory, "records"), seed=0, exp_name="demo",
+            eval_deterministic=False, eval_plan=None, episode_video=False,
+            episode_video_dir=os.path.join(directory, "videos"), episode_video_scale=1, **flags,
+        ),
+    )
+
+
 class PolicyTrainingTest(unittest.TestCase):
     def assertTreeEqual(self, a, b):
         self.assertEqual(jax.tree_util.tree_structure(a), jax.tree_util.tree_structure(b))
@@ -185,6 +203,9 @@ class PolicyTrainingTest(unittest.TestCase):
         obs = {k: v[0] for k, v in batch["observations"].items()}
         sent = []
         class Env:
+            @property
+            def unwrapped(self):
+                return self
             def reset(self):
                 return obs, {}
             def step(self, action):
@@ -195,9 +216,10 @@ class PolicyTrainingTest(unittest.TestCase):
         from serl_launcher.utils.gripper_utils import discretize_gripper_command
         with tempfile.TemporaryDirectory() as directory:
             namespace = dict(
-                config=SimpleNamespace(setup_mode="single-arm-learned-gripper", gripper_action_deadband=0.),
-                FLAGS=SimpleNamespace(action_diagnostics=True, action_diagnostics_dir=directory,
-                                      eval_checkpoint_step=9, eval_n_trajs=2, checkpoint_path=directory),
+                eval_actor_namespace(directory, action_diagnostics=True, action_diagnostics_dir=directory,
+                                     eval_checkpoint_step=9, eval_n_trajs=2, checkpoint_path=directory),
+                config=SimpleNamespace(setup_mode="single-arm-learned-gripper", gripper_action_deadband=0.,
+                                       discount=.99, image_keys=[]),
                 checkpoints=SimpleNamespace(restore_checkpoint=lambda *a, **k: agent.state),
                 ActionDiagnostics=ActionDiagnostics, sample_policy_actions=sample_policy_actions,
                 discretize_gripper_command=discretize_gripper_command,
@@ -234,23 +256,29 @@ class PolicyTrainingTest(unittest.TestCase):
                 self.callback = callback
             def reset(self):
                 return obs, {}
+            def pause_policy(self):
+                pass
             def step(self, action):
                 np.testing.assert_array_equal(action, np.zeros(7))
-                result, version = self.callback(request_obs)
+                # The env accepts (action, version) or (action, version, diagnostics).
+                result, version = self.callback(request_obs)[:2]
                 sampled.append(np.asarray(result))
                 self.version = version
                 return obs, 1., False, True, {"succeed": True, "executed_policy_action": result}
         env = Env()
         from serl_launcher.utils.gripper_utils import discretize_gripper_command
-        namespace = dict(
-            config=SimpleNamespace(setup_mode="single-arm-learned-gripper", gripper_action_deadband=0.),
-            FLAGS=SimpleNamespace(action_diagnostics=False, eval_checkpoint_step=9, eval_n_trajs=1, checkpoint_path="unused"),
-            checkpoints=SimpleNamespace(restore_checkpoint=lambda *a, **k: agent.state),
-            sample_policy_actions=sample_policy_actions, discretize_gripper_command=discretize_gripper_command,
-            jax=jax, np=np, os=os, time=time, print_yellow=lambda *a: None,
-        )
-        exec(compile(source, str(path), "exec"), namespace)
-        namespace["actor"](agent, None, None, env, jax.random.PRNGKey(10))
+        with tempfile.TemporaryDirectory() as directory:
+            namespace = dict(
+                eval_actor_namespace(directory, action_diagnostics=False, eval_checkpoint_step=9,
+                                     eval_n_trajs=1, checkpoint_path="unused"),
+                config=SimpleNamespace(setup_mode="single-arm-learned-gripper", gripper_action_deadband=0.,
+                                       discount=.99, image_keys=[]),
+                checkpoints=SimpleNamespace(restore_checkpoint=lambda *a, **k: agent.state),
+                sample_policy_actions=sample_policy_actions, discretize_gripper_command=discretize_gripper_command,
+                jax=jax, np=np, os=os, time=time, print_yellow=lambda *a: None,
+            )
+            exec(compile(source, str(path), "exec"), namespace)
+            namespace["actor"](agent, None, None, env, jax.random.PRNGKey(10))
         _, key = jax.random.split(jax.random.PRNGKey(10))
         np.testing.assert_array_equal(sampled[0], np.asarray(agent.sample_actions(request_obs, seed=key, argmax=False)))
         self.assertEqual(env.version, "checkpoint:9")

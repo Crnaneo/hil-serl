@@ -5,12 +5,12 @@ from pathlib import Path
 import time
 import warnings
 
-import jax
 import numpy as np
 
 
 def sample_policy_actions(agent, observations, *, seed, deterministic=False, diagnostics=True):
     """Sample once; diagnostics, when supported, describe that exact forward."""
+    import jax
     observations = jax.device_put(observations)
     if diagnostics and hasattr(agent, "sample_actions_with_diagnostics"):
         actions, distribution = agent.sample_actions_with_diagnostics(
@@ -43,7 +43,7 @@ class ActionDiagnostics:
 
     def write(self, *, step, policy_version, distribution, sampled_action,
               submitted_action, executed_action, wire_action=None, intervened=False,
-              valid=True, done=False, source="policy"):
+              valid=True, done=False, source="policy", context=None):
         if self.file is None:
             return {}
 
@@ -60,7 +60,15 @@ class ActionDiagnostics:
             sampled_action=vector(sampled_action), submitted_action=vector(submitted_action),
             executed_action=vector(executed_action) if valid else None,
             wire_action=vector(wire_action),
+            grasp_q_values=vector(distribution.get("grasp_q_values")) if distribution else None,
         )
+        context = context or {}
+        for key in ("episode_id", "actor_episode_id", "command_id", "request_id", "control_step",
+                    "episode_step", "max_episode_length", "termination_reason", "bootstrap_mask",
+                    "mask_semantics_version", "classifier_version", "gripper_commanded_target",
+                    "gripper_measured_position", "grasp_penalty"):
+            value = context.get(key)
+            row[key] = value.item() if isinstance(value, np.generic) else value
         prev = self.previous
         comparable = (prev is not None and valid and prev["transition_valid"]
                       and not prev["done"] and prev["intervened"] == bool(intervened)
@@ -69,6 +77,14 @@ class ActionDiagnostics:
             prev["policy_version"] != policy_version if comparable else None
         )
         stats = {}
+        if row["grasp_q_values"] is not None:
+            q = np.asarray(row["grasp_q_values"])
+            if q.shape == (3,):
+                for name, value in zip(("close", "hold", "open"), q):
+                    stats[f"grasp_q_{name}"] = float(value)
+                row["grasp_q_argmax_action"] = int(q.argmax()) - 1
+                row["grasp_q_top_gap"] = float(np.sort(q)[-1] - np.sort(q)[-2])
+                stats["grasp_q_top_gap"] = row["grasp_q_top_gap"]
         for name in ["mu", "sigma", "mode", "sampled_action", "executed_action"]:
             if row[name] is not None:
                 for axis, value in zip(["x", "y", "z", "rx", "ry", "rz"], row[name][:6]):

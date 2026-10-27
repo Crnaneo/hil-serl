@@ -5,6 +5,7 @@ attribution only; DROID still requests and executes a command on every frame.
 """
 
 from __future__ import annotations
+from experiments.demo.episode_metadata import END_INFO_KEYS
 
 OBSERVATION_DELAY_STEPS = 2
 
@@ -55,7 +56,7 @@ class TwoFrameReplay:
                 # SAC multiplies masks by one more discount. A two-frame
                 # bootstrap therefore uses gamma * mask = gamma**2.
                 result["masks"] = (
-                    0.0 if result["dones"] else self.discount * float(row["masks"])
+                    self.discount * float(row["masks"])
                 )
                 old_penalty = previous.get("grasp_penalty", old_info.get("grasp_penalty"))
                 new_penalty = row.get("grasp_penalty", current_info.get("grasp_penalty"))
@@ -63,6 +64,7 @@ class TwoFrameReplay:
                     result["grasp_penalty"] = float(old_penalty or 0.0) + self.discount * float(new_penalty or 0.0)
                 result["infos"] = {
                     **old_info,
+                    **{k: current_info[k] for k in END_INFO_KEYS if k in current_info},
                     "replay_observation_delay_steps": OBSERVATION_DELAY_STEPS,
                     "replay_next_action_step": current_info["next_action_step"],
                     "intermediate_action_step": current_info["action_step"],

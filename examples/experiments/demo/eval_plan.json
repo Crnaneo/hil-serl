@@ -1,0 +1,80 @@
+{
+  "name": "fixed_three_layouts_five_repeats",
+  "trials": [
+    {
+      "trial_id": "L-1",
+      "layout_id": "L",
+      "placement": "将方块中心放在固定桌面标记 L；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "C-1",
+      "layout_id": "C",
+      "placement": "将方块中心放在固定桌面标记 C；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "R-1",
+      "layout_id": "R",
+      "placement": "将方块中心放在固定桌面标记 R；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "L-2",
+      "layout_id": "L",
+      "placement": "将方块中心放在固定桌面标记 L；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "C-2",
+      "layout_id": "C",
+      "placement": "将方块中心放在固定桌面标记 C；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "R-2",
+      "layout_id": "R",
+      "placement": "将方块中心放在固定桌面标记 R；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "L-3",
+      "layout_id": "L",
+      "placement": "将方块中心放在固定桌面标记 L；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "C-3",
+      "layout_id": "C",
+      "placement": "将方块中心放在固定桌面标记 C；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "R-3",
+      "layout_id": "R",
+      "placement": "将方块中心放在固定桌面标记 R；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "L-4",
+      "layout_id": "L",
+      "placement": "将方块中心放在固定桌面标记 L；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "C-4",
+      "layout_id": "C",
+      "placement": "将方块中心放在固定桌面标记 C；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "R-4",
+      "layout_id": "R",
+      "placement": "将方块中心放在固定桌面标记 R；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "L-5",
+      "layout_id": "L",
+      "placement": "将方块中心放在固定桌面标记 L；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "C-5",
+      "layout_id": "C",
+      "placement": "将方块中心放在固定桌面标记 C；朝向、篮子位置和机械臂初始姿态保持一致。"
+    },
+    {
+      "trial_id": "R-5",
+      "layout_id": "R",
+      "placement": "将方块中心放在固定桌面标记 R；朝向、篮子位置和机械臂初始姿态保持一致。"
+    }
+  ]
+}

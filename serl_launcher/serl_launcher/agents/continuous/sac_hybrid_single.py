@@ -199,6 +199,11 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         # Minimum Q across (subsampled) ensemble members 保守估计
         target_next_min_q = target_next_qs.min(axis=0)
         chex.assert_shape(target_next_min_q, (batch_size,))
+        # Optional upper bound on the bootstrapped value (e.g. 1.0 for a single
+        # terminal success reward of 1). Values above it are infeasible and
+        # would otherwise compound through long gamma=0.99 chains.
+        if self.config.get("target_q_max") is not None:
+            target_next_min_q = jnp.minimum(target_next_min_q, self.config["target_q_max"])
 
         target_q = (
             batch["rewards"]
@@ -449,6 +454,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
                 "mu": base.mean(),
                 "sigma": base.stddev(),
                 "mode": dist.mode(),
+                "grasp_q_values": grasp_q_values,
             }
         return actions
 

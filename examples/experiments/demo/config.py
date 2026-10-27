@@ -2,6 +2,7 @@ import os
 import json
 import jax
 import jax.numpy as jnp
+from flax.training import checkpoints
 
 from serl_launcher.wrappers.serl_obs_wrappers import SERLObsWrapper
 from serl_launcher.wrappers.chunking import ChunkingWrapper
@@ -10,12 +11,14 @@ from serl_launcher.networks.reward_classifier import load_classifier_func
 from experiments.config import DefaultTrainingConfig
 from experiments.demo.droid_env import (
     DroidGripperPenaltyWrapper,
+    DroidEpisodeMetadataWrapper,
     DroidLocalHorizonWrapper,
     DroidPolicyServerEnv,
     DroidRewardClassifierWrapper,
 )
 from experiments.demo.keyboard_signals import KeyboardSignalWrapper
 from experiments.demo.droid_rtc_env import DroidRTCServerEnv
+from experiments.demo.episode_metadata import checkpoint_fingerprint
 
 
 class EnvConfig:
@@ -54,9 +57,9 @@ class EnvConfig:
     EEF_TARGET_LIMIT_MODE = os.environ.get(
         "HIL_SERL_EEF_TARGET_LIMIT_MODE", "bounded"
     )
-    # 达到该步数后 episode 以 failure 终止（等价旧 Franka 设置下的超时终止；
-    # 150 步 + 起始帧即旧视频里的 151f）。由 DroidLocalHorizonWrapper 强制执行。
-    MAX_EPISODE_LENGTH = 200
+    # 正式任务期限：计入策略与人工接管的有效执行步骤，超时以 mask=0 终止。
+    # 最后一条有效 transition 仍允许由分类器确认成功。
+    MAX_EPISODE_LENGTH = 130
 
     # Compatibility metadata / legacy adapter defaults only. RTC takes its
     # actual physical scale from DROID initialization and per-message fields.
@@ -81,7 +84,7 @@ class EnvConfig:
     # 人工接管和旧 demo 的第 7 维按符号解释：<0 闭合，=0 保持，>0 张开。
     GRIPPER_ACTION_DEADBAND = 0.0
     GRIPPER_OPEN_THRESHOLD = 0.9
-    GRIPPER_PENALTY = -0.02
+    GRIPPER_PENALTY = -0.007
 
 
 class TrainConfig(DefaultTrainingConfig):
@@ -93,9 +96,18 @@ class TrainConfig(DefaultTrainingConfig):
     proprio_keys = ["tcp_pose", "tcp_vel", "tcp_force", "tcp_torque", "gripper_pose"]
     # state dim: pose 6 + measured twist 6 + force 3 + torque 3 + gripper 1 = 19
 
-    # 200 步 episode 的稀疏奖励：0.97^200≈0.002 几乎传不回起点，0.99^200≈0.13。
+    # 原 200 步上限下选择 γ=0.99：0.97^200≈0.002，0.99^200≈0.13；缩短上限时保持折扣不变。
     # 只在本任务覆盖，DefaultTrainingConfig 保持原版 0.97。
     discount = 0.99
+    # RLPD/REDQ: target = min over 2 of 10 critics. With 2 critics Q drifted
+    # above the reward bound (1.0) on 2026-10-20/21 at discount 0.99.
+    critic_ensemble_size = 10
+    critic_subsample_size = 2
+    # The only reward is 1 at a success terminal, so no Q can exceed 1. On
+    # 2026-10-21 mid-episode Q still drifted to 1.0-1.2 with 10 critics; cap
+    # the bootstrapped target and halve critic updates per env step (4 -> 2).
+    target_q_max = 1.0
+    cta_ratio = 1
     buffer_period = 200        # 落盘频率（调小以减少崩溃/重启时的数据丢失）
     checkpoint_period = 1000   # 检查点存储频率（到点立即保存）
     steps_per_update = 50      # 多少步执行一次更新
@@ -115,6 +127,7 @@ class TrainConfig(DefaultTrainingConfig):
         save_video=False,
         classifier=False,
         data_collection=False,
+        classifier_data_collection=False,
     ):
         # DROID owns robot/camera IO; the RTC adapter serves inference and
         # independently assembles Gym transitions from execution feedback.
@@ -123,17 +136,22 @@ class TrainConfig(DefaultTrainingConfig):
             fake_env=fake_env,
             save_video=save_video,
             config=EnvConfig(),
+            **({"classifier_data_collection": classifier_data_collection}
+               if self.DROID_RTC_ENABLED and classifier_data_collection else {}),
         )
         if not fake_env:
-            env = KeyboardSignalWrapper(env)
+            env = KeyboardSignalWrapper(
+                env, success_terminates=not classifier_data_collection
+            )
         # 本地步数上限必须包在 KeyboardSignalWrapper 之上：终止信号只能从本层
         # 发出，KeyboardSignalWrapper._boundary 才保持 False，复位泵会继续给
         # 挂起的 DROID 请求回零动作；包在其下会让复位泵死等一个 DROID 发不出
         # 的请求（见 DroidLocalHorizonWrapper 类注释）。
         # 采集场景（record_success_fail/record_demos，data_collection=True）
-        # episode 由人工 Shift/空格或 DROID 会话边界结束，不启用本地截断：
-        # 连续长失败段不会被 15s 强制打断，也免去多余的复位确认轮次。
-        if not data_collection:
+        # episode 由人工结束信号或 DROID 会话边界结束，不启用本地截断：
+        # classifier_data_collection 的空格只标注图像，不结束 episode。
+        # 连续采集不会被训练步数上限强制打断。
+        if not (data_collection or classifier_data_collection):
             env = DroidLocalHorizonWrapper(
                 env, max_episode_length=EnvConfig.MAX_EPISODE_LENGTH
             )
@@ -153,15 +171,19 @@ class TrainConfig(DefaultTrainingConfig):
             }
 
         # 视觉奖励分类器
+        classifier_version = "disabled"
         if classifier:
+            classifier_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "classifier_ckpt"))
+            classifier_checkpoint = checkpoints.latest_checkpoint(classifier_root)
+            if classifier_checkpoint is None:
+                raise FileNotFoundError(f"No reward classifier checkpoint in {classifier_root}")
+            classifier_version = checkpoint_fingerprint(classifier_checkpoint)
             classifier_func = load_classifier_func(
                 key=jax.random.PRNGKey(0),
                 sample=env.observation_space.sample(),
                 image_keys=self.classifier_keys,
                 # 相对 config 文件定位到 examples/classifier_ckpt，避免依赖运行目录
-                checkpoint_path=os.path.abspath(
-                    os.path.join(os.path.dirname(__file__), "..", "..", "classifier_ckpt")
-                ),
+                checkpoint_path=classifier_checkpoint,
             )
 
             def reward_func(obs):
@@ -178,4 +200,7 @@ class TrainConfig(DefaultTrainingConfig):
             penalty=EnvConfig.GRIPPER_PENALTY,
         )
 
-        return env
+        return DroidEpisodeMetadataWrapper(
+            env, classifier_version=classifier_version,
+            horizon_enabled=not (data_collection or classifier_data_collection),
+        )

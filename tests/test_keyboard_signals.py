@@ -9,10 +9,13 @@ import websockets.sync.client
 from experiments.demo.droid_env import (
     DroidPolicyServerEnv,
     DroidRewardClassifierWrapper,
+    DroidLocalHorizonWrapper,
+    DroidEpisodeMetadataWrapper,
     pack_message,
     unpack_message,
 )
 from experiments.demo.keyboard_signals import KeyboardSignals, KeyboardSignalWrapper
+from experiments.demo.stdin_keyboard import KeyCode
 from test_droid_env import _Config, _free_port, _protocol_obs
 
 
@@ -91,6 +94,113 @@ class KeyboardSignalsTest(unittest.TestCase):
         self.assertTrue(done)
         self.assertTrue(info["succeed"])
         self.assertEqual(info["reward"], 1)
+
+    def test_stop_key_truncates_and_direct_f_still_fails(self):
+        for key, terminated, truncated, mask in (("t", False, True, 1.), ("f", True, False, 0.)):
+            with self.subTest(key=key):
+                env = KeyboardSignalWrapper(_Env(), self.signals)
+                env.reset()
+                self.tap(KeyCode(key))
+                _, reward, term, trunc, info = env.step(np.zeros(7))
+                self.assertEqual((reward, term, trunc, info["bootstrap_mask"]), (0, terminated, truncated, mask))
+
+    def test_failure_overrides_stop_and_success(self):
+        env = DroidRewardClassifierWrapper(KeyboardSignalWrapper(_Env(), self.signals), lambda _: 1)
+        env.reset()
+        for key in (KeyCode("t"), "space", KeyCode("f")):
+            self.tap(key)
+        _, reward, term, trunc, info = env.step(np.zeros(7))
+        self.assertEqual((reward, term, trunc, info["bootstrap_mask"]), (0, True, False, 0.))
+        self.assertEqual(info["termination_reason"], "mark_failure")
+
+    def test_classifier_success_overrides_early_stop(self):
+        env = DroidRewardClassifierWrapper(KeyboardSignalWrapper(_Env(), self.signals), lambda _: 1)
+        env.reset()
+        self.tap(KeyCode("t"))
+        _, reward, term, trunc, info = env.step(np.zeros(7))
+        self.assertEqual((reward, term, trunc, info["bootstrap_mask"]), (1, True, False, 0.))
+        self.assertEqual(info["termination_reason"], "classifier_success")
+
+    def test_stop_is_latched_and_cleared_during_reset(self):
+        self.tap(KeyCode("T"))
+        self.assertEqual(self.signals.read(include_stop=True), (0, 0, 1))
+        self.assertEqual(self.signals.read(include_stop=True), (0, 0, 0))
+        self.tap(KeyCode("t"))
+        self.signals.begin_reset()
+        self.tap(KeyCode("t"))
+        self.signals.end_reset()
+        self.assertEqual(self.signals.read(include_stop=True), (0, 0, 0))
+
+    def test_deadline_checks_final_image_and_records_final_semantics(self):
+        for success in (False, True):
+            with self.subTest(success=success):
+                base = _Env()
+                base.curr_path_length = base.max_episode_length = 130
+                env = DroidEpisodeMetadataWrapper(DroidRewardClassifierWrapper(
+                    DroidLocalHorizonWrapper(KeyboardSignalWrapper(base, self.signals), 130),
+                    lambda _: success), classifier_version="test-classifier")
+                _, reset_info = env.reset()
+                self.tap(KeyCode("t"))  # The deadline must still win over an early-stop key.
+                _, reward, term, trunc, info = env.step(np.zeros(7))
+                self.assertEqual((reward, term, trunc, info["bootstrap_mask"]), (int(success), True, False, 0.))
+                self.assertEqual(info["succeed"], success)
+                self.assertEqual(info["termination_reason"], "classifier_success" if success else "local_horizon_reached")
+                self.assertEqual(info["actor_episode_id"], reset_info["actor_episode_id"])
+                self.assertEqual(info["episode_step"], 130)
+                self.assertEqual(info["classifier_version"], "test-classifier")
+
+    def test_classifier_hold_labels_every_frame_without_ending_or_pausing(self):
+        from unittest.mock import Mock
+
+        base = _Env()
+        base.rtc_enabled = True
+        base.pause_policy = Mock()
+        env = KeyboardSignalWrapper(base, self.signals, success_terminates=False)
+        env.reset()
+        self.signals._on_press("space")
+        for _ in range(4):
+            _, reward, done, truncated, info = env.step(np.zeros(7))
+            self.assertEqual(reward, 1)
+            self.assertEqual(info["reward"], 1)
+            self.assertFalse(done or truncated)
+        base.pause_policy.assert_not_called()
+        self.signals._on_release("space")
+        _, reward, done, _, info = env.step(np.zeros(7))
+        self.assertEqual(reward, 0)
+        self.assertEqual(info["reward"], 0)
+        self.assertFalse(done)
+        self.tap("shift")
+        _, _, done, _, info = env.step(np.zeros(7))
+        self.assertTrue(done)
+        self.assertEqual(info["termination_reason"], "mark_failure")
+        base.pause_policy.assert_called()
+
+    def test_classifier_terminal_space_repeats_do_not_cycle_resets(self):
+        env = KeyboardSignalWrapper(_Env(), self.signals, success_terminates=False)
+        env.reset()
+        # stdin synthesizes a release for every repeat byte while held.
+        for _ in range(10):
+            self.tap("space")
+            _, reward, done, truncated, info = env.step(np.zeros(7))
+            self.assertEqual(reward, 1)
+            self.assertEqual(info["reward"], 1)
+            self.assertFalse(done or truncated)
+
+    def test_rtc_keys_pause_without_waiting_for_gym_step(self):
+        from unittest.mock import Mock
+        base = _Env()
+        base.rtc_enabled = True
+        base.pause_policy = Mock()
+        KeyboardSignalWrapper(base, self.signals)
+        for key in ("space", "shift", KeyCode("t")):
+            base.pause_policy.reset_mock()
+            self.tap(key)
+            base.pause_policy.assert_called_once_with(discard_transitions=False)
+        self.signals.begin_reset()
+        base.pause_policy.reset_mock()
+        self.tap("space")
+        base.pause_policy.assert_not_called()
+        self.assertTrue(self.signals.reset_confirmed())
 
     def test_shift_overrides_manual_and_classifier_success(self):
         env = DroidRewardClassifierWrapper(
@@ -177,3 +287,53 @@ class KeyboardSignalsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _RTCEnv(_Env):
+    """Empty RTC steps until a queued executed transition becomes valid."""
+
+    def __init__(self, empty_steps):
+        self.unwrapped_rtc = SimpleNamespace(rtc_enabled=True, pause_policy=lambda **kwargs: None)
+        self.empty_steps = empty_steps
+        self.calls = 0
+
+    @property
+    def unwrapped(self):
+        return self.unwrapped_rtc
+
+    def step(self, action):
+        self.calls += 1
+        valid = self.calls > self.empty_steps
+        return np.full(1, self.calls), 0, False, False, {"succeed": False, "transition_valid": valid}
+
+
+class RTCTerminalRowTest(unittest.TestCase):
+    def setUp(self):
+        self.signals = KeyboardSignals(_Keyboard)
+        self.addCleanup(self.signals.close)
+
+    def press(self, env, key):
+        env.reset()
+        self.signals._on_press(key)
+        self.signals._on_release(key)
+        return env.step(np.zeros(7))
+
+    def test_failure_key_on_empty_rtc_step_ends_on_the_next_executed_transition(self):
+        base = _RTCEnv(empty_steps=2)
+        obs, reward, done, _, info = self.press(KeyboardSignalWrapper(base, self.signals), "left")
+        self.assertTrue(done and info["transition_valid"])
+        self.assertEqual((info["mark"], reward, info["termination_reason"]), (1, 0, "mark_failure"))
+        self.assertEqual(obs[0], 3)  # The third step was the first valid one.
+
+    def test_success_key_on_empty_rtc_step_keeps_its_reward(self):
+        obs, reward, done, _, info = self.press(KeyboardSignalWrapper(_RTCEnv(1), self.signals), "space")
+        self.assertTrue(done and info["transition_valid"] and info["succeed"])
+        self.assertEqual((reward, info["termination_reason"]), (1, "manual_reward"))
+
+    def test_no_executed_transition_within_wait_still_ends_the_episode(self):
+        import experiments.demo.keyboard_signals as ks
+        old, ks.RTC_TERMINAL_WAIT_S = ks.RTC_TERMINAL_WAIT_S, 0.05
+        self.addCleanup(setattr, ks, "RTC_TERMINAL_WAIT_S", old)
+        _, _, done, _, info = self.press(KeyboardSignalWrapper(_RTCEnv(10 ** 9), self.signals), "left")
+        self.assertTrue(done)
+        self.assertFalse(info["transition_valid"])

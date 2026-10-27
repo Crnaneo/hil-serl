@@ -105,6 +105,20 @@ class DroidRTCTest(unittest.TestCase):
         self.assertEqual(metadata["supported_chunk_sizes"], [1])
         self.assertEqual(metadata["policy_gripper_action_space"], "signed_close_hold_open")
 
+    def test_diagnostics_follow_executed_request_not_latest_inference(self):
+        env = self.env()
+        diagnostics = {"grasp_q_values": np.array([.6, .2, .1])}
+        env.set_policy(lambda obs: (np.array([0, 0, 0, 0, 0, 0, -1]), "v7", diagnostics))
+        env._infer(request())
+        diagnostics["grasp_q_values"][:] = 9
+        env._infer(request(request_id="later"))
+        event = transition("executed", source="POLICY", request_id="request", terminated=True)
+        env._feedback(event)
+        info = env.step(np.zeros(7))[-1]
+        np.testing.assert_allclose(info["policy_diagnostics"]["grasp_q_values"], [.6, .2, .1])
+        self.assertEqual(info["request_id"], "request")
+        self.assertEqual(info["command_id"], "command:executed")
+
     def test_initialization_and_inference_accept_droid_scale_instead_of_local_default(self):
         env = self.env()
         scale = np.array([.01] * 3 + [.06] * 3)
@@ -295,6 +309,99 @@ class DroidRTCTest(unittest.TestCase):
         self.assertTrue(info["executed_action_outside_box"])
         np.testing.assert_array_equal(info["replay_action"], [1, 1, 0, 0, 0, 0, 0])
 
+    def test_box_clipped_label_from_droid_pose_bounds_is_accepted_but_large_overflow_is_not(self):
+        env = self.env()
+        self.decide(env, "r1", [1, 0, 0, 0, 0, 1, 0])
+        # DROID's Euler pitch clip stretched yaw to 1.01 x scale; it sent the box-clipped label.
+        event = transition(source="POLICY", request_id="r1", target=[.2, 0, 0, 0, 0, .202, 1])
+        event["learning_action"] = np.r_[1., 0, 0, 0, 0, 1., -1]
+        env._feedback(event)
+        info = env.step(np.zeros(7))[-1]
+        np.testing.assert_array_equal(info["replay_action"], [1, 0, 0, 0, 0, 1, 0])
+        self.assertEqual(env._decision_diagnostics()["label_box_clipped"], 1)
+        # A target far outside the box (e.g. pose limits in degrees) is still a protocol error.
+        env = self.env()
+        self.decide(env, "r1", [0, 0, 0, 0, 0, -1, 0])
+        event = transition(source="POLICY", request_id="r1", target=[0, 0, 0, 0, 0, 23. - 4 * np.pi, 1])
+        event["learning_action"] = np.r_[0., 0, 0, 0, 0, -1., -1]
+        with self.assertRaisesRegex(ValueError, "does not describe sent_target"):
+            env._feedback(event)
+
+    def test_policy_row_pulled_back_by_pose_bounds_is_dropped_not_fatal(self):
+        # PC2 journal command ff630206e33941b5b88e5f42298a673d (2026-10-20 19:21):
+        # pitch -0.119 was outside the console bound -0.087; the clip pulled the
+        # target back so its x rotation reached 1.1143 while the label was -1.
+        pose = [.4551956786370419, .03310229349419023, .3576607807049549,
+                3.1367138763220432, -.11881505581549368, .7129296089396697]
+        env = DroidRTCServerEnv(fake_env=True, config=RTCConfig())
+        self.addCleanup(env.close)
+        env._infer(request(pose=pose, execution_action_scale=[.05] * 6))
+        env.reset()
+        event = transition(
+            source="POLICY", before_pose=pose, execution_action_scale=[.05] * 6,
+            target=[.4905991627431058, .04324282053395654, .35583466221336485,
+                    3.0902568445118366, -.087, .7280015944025637, 1.],
+            action_reference_pose=pose,
+            learning_action=[.7080696821212773, .20281054079532623, -.03652236983180068, -1.,
+                             -.13167613578241819, .2059097206043095, -1.])
+        env._feedback(event)
+        self.assertIsNone(env._pending_policy)
+        self.assertEqual(env._feedback_diagnostics()["exclusions"]["target_bound_clip_exceeds_action_box"], 1)
+        self.assertIsNone(env._feedback_error)
+
+    def test_classifier_images_survive_real_human_label_overflow_without_relaxing_replay(self):
+        # PC2 journal command 7a1ee0c64405487b8eb9ea9771b0b92a (2026-10-20).
+        # Source yaw/pitch clipping produces 1.12099 at the source observation,
+        # while the executed EEF delta is within the normalized action box.
+        pose = [.5507882014495211, -.12510464238562352, .21907135758606547,
+                3.102500818314369, .12479373822460516, .8089502130169386]
+        event = transition(
+            "real-human-label-overflow", before_pose=pose,
+            target=[.5163137398018848, -.16070974994258685, .21721540317325722,
+                    3.1349802962876887, .087, .7829964840565395, 1.],
+            execution_action_scale=[.05] * 6,
+            action_reference_pose=[.5663137398018848, -.11070974994258684, .22136572996989612,
+                                   3.088100029107472, .11991435144629281, .826646981207116],
+            learning_action=[-1., -1., -.08300653593277807, 1., .21590982192724473,
+                             -.9696063481272283, -1.],
+        )
+        for image_only in (False, True):
+            with self.subTest(classifier_data_collection=image_only):
+                env = DroidRTCServerEnv(fake_env=True, config=RTCConfig(),
+                                        classifier_data_collection=image_only)
+                self.addCleanup(env.close)
+                env._infer(request(pose=pose, execution_action_scale=[.05] * 6))
+                env.reset()
+                if not image_only:
+                    # Replay drops the row (never stores it) but the run continues.
+                    env._feedback(event)
+                    self.assertTrue(env._transitions.empty())
+                    self.assertIsNone(env._feedback_error)
+                    self.assertEqual(env._feedback_diagnostics()["exclusions"]
+                                     ["target_bound_clip_exceeds_action_box"], 1)
+                    continue
+                env._feedback(event)
+                obs, _, done, truncated, info = env.step(np.zeros(7))
+                self.assertFalse(done or truncated)
+                self.assertFalse(info["transition_valid"])
+                self.assertTrue(info["classifier_observation_valid"])
+                self.assertIn(event["event_id"], env._seen_events)
+                self.assertTrue(env._transitions.empty())
+                self.assertIsNone(env._feedback_error)
+                self.assertTrue(env._policy_enabled)
+                np.testing.assert_allclose(env.curr_cartesian_position[:3],
+                                           np.asarray(pose[:3]) + [.001, 0, 0], atol=1e-7)
+
+    def test_classifier_mode_still_rejects_missing_camera_reference(self):
+        env = DroidRTCServerEnv(fake_env=True, config=RTCConfig(), classifier_data_collection=True)
+        self.addCleanup(env.close)
+        env._infer(request())
+        event = transition("missing-classifier-image", obs_id="missing-image",
+                           observation={"__obs_ref__": "missing-image"})
+        with self.assertRaisesRegex(ValueError, "Unresolved"):
+            env._feedback(event)
+        self.assertNotIn(event["event_id"], env._seen_events)
+
     def test_legacy_rtc_rows_are_accepted_only_for_human_commands(self):
         human = {"replay_schema": RTC_LEGACY_REPLAY_SCHEMA, "source": "HUMAN", "execution_action_scale": [.2] * 6}
         require_rtc_replay({"infos": human}, "v1 demo")
@@ -472,6 +579,8 @@ class DroidRTCTest(unittest.TestCase):
 
     def test_malformed_feedback_still_fails_with_the_original_error(self):
         env = self.env(live=True)
+        policy = Mock(return_value=(np.ones(7), "moving"))
+        env.set_policy(policy)
         with websockets.sync.client.connect(env.server_url, compression=None, max_size=None) as feedback:
             unpack_message(feedback.recv(timeout=1))
             event = transition("bad-reference")
@@ -484,6 +593,38 @@ class DroidRTCTest(unittest.TestCase):
                     env._cv.wait(.05)
             with self.assertRaisesRegex(RuntimeError, "ValueError: RTC observation reference does not match obs_id"):
                 env.step(np.zeros(7))
+            self.assertFalse(env._policy_enabled)
+            response = env._infer(request())
+            self.assertEqual(response["policy_version"], "hold")
+            np.testing.assert_array_equal(response["actions"], np.zeros((1, 7)))
+            policy.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "RTC feedback ingress failed"):
+                env.reset()
+
+    def test_fatal_feedback_cancels_inflight_inference(self):
+        env = self.env(live=True)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def policy(obs):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError("test inference timed out")
+            return np.ones(7), "moving"
+        env.set_policy(policy)
+        with websockets.sync.client.connect(env.server_url, compression=None, max_size=None) as infer:
+            infer.recv(timeout=1)
+            infer.send(pack_message(request()))
+            self.assertTrue(entered.wait(1))
+            with websockets.sync.client.connect(env.server_url, compression=None, max_size=None) as feedback:
+                feedback.recv(timeout=1)
+                event = transition("bad-reference")
+                event["observation"] = {"__obs_ref__": "different-frame"}
+                feedback.send(pack_message({"message_type": "rtc_feedback", "event": event}))
+                self.assertIn("reference does not match obs_id", feedback.recv(timeout=1))
+                release.set()
+                response = unpack_message(infer.recv(timeout=1))
+                self.assertEqual(response["policy_version"], "hold")
+                np.testing.assert_array_equal(response["actions"], np.zeros((1, 7)))
 
     def test_missing_cached_observation_requests_exact_retry_without_stopping_collection(self):
         env = self.env(live=True)
@@ -513,6 +654,39 @@ class DroidRTCTest(unittest.TestCase):
         for i in range(2):
             base._feedback(transition(str(i)))
             self.assertEqual(env.step(np.zeros(7))[-1]["grasp_penalty"], -.02 if i == 0 else 0)
+
+    def test_within_frame_sensor_check_v2_is_accepted_and_unknown_protocol_is_not(self):
+        env = self.env()
+        env._feedback(transition("v2", post_sensor_check={
+            "protocol": "native_after_submit_sdk_within_frame_v2", "valid": True}))
+        self.assertTrue(env.step(np.zeros(7))[-1]["transition_valid"])
+        env._feedback(transition("unknown", post_sensor_check={"protocol": "something_else", "valid": True}))
+        info = env.step(np.zeros(7))[-1]
+        self.assertFalse(info["transition_valid"])
+        self.assertEqual(info["rtc_feedback"]["exclusions"]["post_sensor_timestamps_unverified_or_stale"], 1)
+
+    def test_human_repeat_of_current_gripper_target_is_labelled_stay(self):
+        base = self.env()
+        env = DroidGripperPenaltyWrapper(base)
+        env.reset()
+        self.assertEqual(env.commanded_state, 1)  # Open at reset.
+        # DROID labels every HUMAN step with an absolute target: close, close, open.
+        for event_id, target_gripper in (("close", 1.), ("hold-closed", 1.), ("open", 0.)):
+            base._feedback(transition(event_id, target=[0, 0, 0, 0, 0, 0, target_gripper]))
+        first, second, third = (env.step(np.zeros(7))[-1] for _ in range(3))
+        self.assertEqual(first["intervene_action"][-1], -1)
+        self.assertEqual(first["grasp_penalty"], -.02)
+        self.assertNotIn("gripper_label_relabeled_stay", first)
+        # Repeating the already-commanded close is the DQN's stay action, free.
+        self.assertEqual(second["intervene_action"][-1], 0)
+        self.assertTrue(second["gripper_label_relabeled_stay"])
+        self.assertEqual(second["grasp_penalty"], 0)
+        np.testing.assert_array_equal(second["intervene_action"][:6], first["intervene_action"][:6])
+        # The base-frame label and executed diagnostics are untouched.
+        self.assertEqual(second["executed_policy_action"][-1], -1)
+        self.assertEqual(third["intervene_action"][-1], 1)
+        self.assertEqual(third["grasp_penalty"], -.02)
+        self.assertEqual(env.commanded_state, 1)
 
     def test_empty_actor_reports_feedback_exclusions_without_fabricating_samples(self):
         env = self.env()

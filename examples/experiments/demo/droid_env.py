@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 import traceback
+import uuid
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -29,6 +30,7 @@ import websockets.sync.server
 from scipy.spatial.transform import Rotation
 
 from serl_launcher.utils.gripper_utils import discretize_gripper_command
+from experiments.demo.episode_metadata import MASK_SEMANTICS_VERSION
 
 
 EEF_CONTROL_PROTOCOL = "absolute_target_obs_normalized_action_v3"
@@ -981,12 +983,14 @@ class DroidLocalHorizonWrapper(gym.Wrapper):
         observation, reward, terminated, truncated, info = self.env.step(action)
         if (
             not terminated
-            and not truncated
+            and (not truncated or info.get("termination_reason") == "operator_stop")
             and self.max_episode_length > 0
             and getattr(self.env.unwrapped, "curr_path_length", 0)
             >= self.max_episode_length
         ):
             terminated = True
+            truncated = False
+            info["bootstrap_mask"] = 0.0
             info["local_horizon_reached"] = True
             info["termination_reason"] = "local_horizon_reached"
         if (terminated or truncated) and getattr(self.env.unwrapped, "rtc_enabled", False):
@@ -1023,11 +1027,22 @@ class DroidGripperPenaltyWrapper(gym.Wrapper):
             effective = action
         effective = np.asarray(effective).reshape(-1)
         command = discretize_gripper_command(effective[-1], deadband=0.0)
+        if command != 0 and command == self.commanded_state and info.get("intervene_action") is not None:
+            # DROID HIL labels every step with an absolute open/close target,
+            # so takeovers would never show the DQN's "stay" action. Repeating
+            # the current target is a stay; relabel it so HUMAN rows teach it.
+            relabeled = np.array(info["intervene_action"], copy=True)
+            relabeled.reshape(-1)[-1] = 0
+            info["intervene_action"] = relabeled
+            info["gripper_label_relabeled_stay"] = True
+            command = 0
         target = self.commanded_state if command == 0 else command
         switched = target != self.commanded_state
         self.commanded_state = target
         grasp_penalty = self.penalty if switched else 0.0
         info["grasp_penalty"] = grasp_penalty
+        info["gripper_commanded_target"] = self.commanded_state
+        info["gripper_measured_position"] = float(self.env.unwrapped.curr_gripper_position)
         return observation, reward, terminated, truncated, info
 
 
@@ -1047,13 +1062,21 @@ class DroidRewardClassifierWrapper(gym.Wrapper):
 
     def step(self, action):
         observation, reward, terminated, truncated, info = self.env.step(action)
-        if terminated and not info.get("succeed", False):
+        # A hard deadline still permits success on its final valid transition.
+        # Explicit failure/session boundaries must not be overridden by an image.
+        if (terminated and not info.get("succeed", False)
+                and info.get("termination_reason") != "local_horizon_reached"):
+            info["bootstrap_mask"] = 0.0
             return observation, reward, terminated, truncated, info
         if info.get("transition_valid", True):
             classified_success = bool(self.reward_classifier_func(observation))
             reward = int(classified_success or info.get("reward", 0) == 1)
             self.episode_succeeded = bool(reward)
             terminated = terminated or bool(reward)
+            if reward:
+                truncated = False
+                info["termination_reason"] = ("manual_reward" if info.get("reward") == 1
+                                              else "classifier_success")
             info["bootstrap_mask"] = 0.0 if terminated else 1.0
         else:
             self.episode_succeeded = bool(info.get("succeed", False))
@@ -1061,3 +1084,36 @@ class DroidRewardClassifierWrapper(gym.Wrapper):
         if (terminated or truncated) and getattr(self.env.unwrapped, "rtc_enabled", False):
             self.env.unwrapped.pause_policy()
         return observation, reward, terminated, truncated, info
+
+
+class DroidEpisodeMetadataWrapper(gym.Wrapper):
+    """Record the final semantics after keyboard, horizon and reward wrappers."""
+
+    def __init__(self, env, *, classifier_version="disabled", horizon_enabled=True):
+        super().__init__(env)
+        self.classifier_version = classifier_version
+        self.horizon_enabled = horizon_enabled
+        self.actor_episode_id = None
+
+    def reset(self, **kwargs):
+        observation, info = self.env.reset(**kwargs)
+        self.actor_episode_id = uuid.uuid4().hex
+        return observation, self._annotate(info, False, False)
+
+    def _annotate(self, info, terminated, truncated):
+        info = dict(info)
+        info.update(
+            actor_episode_id=self.actor_episode_id,
+            episode_step=int(getattr(self.env.unwrapped, "curr_path_length", 0)),
+            max_episode_length=(int(getattr(self.env.unwrapped, "max_episode_length", 0))
+                                if self.horizon_enabled else 0),
+            mask_semantics_version=MASK_SEMANTICS_VERSION,
+            classifier_version=self.classifier_version,
+            terminated=bool(terminated), truncated=bool(truncated),
+            episode_end=bool(terminated or truncated), bootstrap_mask=float(not terminated),
+        )
+        return info
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        return observation, reward, terminated, truncated, self._annotate(info, terminated, truncated)
