@@ -529,8 +529,12 @@ class DroidPolicyServerEnv(gym.Env):
         mode = protocol_obs.get(
             "observation/eef_target_limit_mode", protocol_obs.get("eef_target_limit_mode")
         )
-        if mode is not None and mode != self.eef_target_limit_mode:
-            raise ValueError("DROID eef_target_limit_mode does not match EnvConfig")
+        if mode in ("bounded", "unbounded") and mode != self.eef_target_limit_mode:
+            # DROID executes the targets, so its reported mode is authoritative.
+            # The mode is only advertised metadata here; it never changes labels.
+            print(f"[DROID] eef_target_limit_mode {self.eef_target_limit_mode} -> {mode} (reported by DROID)",
+                  flush=True)
+            self.eef_target_limit_mode = mode
 
     @staticmethod
     def _action_step(protocol_obs):

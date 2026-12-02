@@ -82,10 +82,14 @@ class ImpedanceContractTest(unittest.TestCase):
         env._construct_obs(frame)
         for key, value in (("observation/eef_action_scale", [0.075] * 3 + [0.15] * 3),
                            ("observation/eef_action_scale", [0.2] * 5),
-                           ("observation/eef_action_scale", [np.nan] * 6),
-                           ("observation/eef_target_limit_mode", "unbounded")):
+                           ("observation/eef_action_scale", [np.nan] * 6)):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 env._construct_obs({**frame, key: value})
+        # DROID's executed limit mode is adopted instead of rejected.
+        env._construct_obs({**frame, "observation/eef_target_limit_mode": "unbounded"})
+        self.assertEqual(env.eef_target_limit_mode, "unbounded")
+        env._construct_obs(frame)
+        self.assertEqual(env.eef_target_limit_mode, "bounded")
         # Current DROID sends both aliases; either one is accepted alone.
         frame["eef_action_scale"] = frame.pop("observation/eef_action_scale")
         frame["eef_target_limit_mode"] = frame.pop("observation/eef_target_limit_mode")
